@@ -54,6 +54,7 @@
   "skin.floatReadabilityLabel": "Clarity",
   "skin.floatBlurLabel": "Blur",
   "skin.floatQuickImport": "Import .zip / .css",
+  "skin.dockDragHandle": "Drag to move dock · Double-click to reset",
   "skin.customDirHint": "Custom skin folder: {path}",
   "skin.confirmDelete": "Delete custom skin \"{name}\"? This removes its folder from your custom skins directory.",
   "skin.confirmDeleteTitle": "Delete Custom Skin",

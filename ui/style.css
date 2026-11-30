@@ -865,6 +865,40 @@ html[data-ks-bg-active="true"] .kt-conversation-host textarea {
   display: none !important;
 }
 
+/* Smoothly transition v2-dock position during composer avoidance, disabled while dragging */
+.kt-v2 .flex-1 > .absolute:has([data-test="v2-dock"]):not([data-ks-dock-dragging="true"]) {
+  transition: bottom 0.14s ease-out, right 0.14s ease-out;
+}
+
+.ks-dock-drag-handle {
+  height: 1.75rem;
+  width: 1.1rem;
+  margin-right: 0.08rem;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted, #6c655d);
+  background: transparent;
+  cursor: grab;
+  touch-action: none;
+  opacity: 0.72;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.ks-dock-drag-handle:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--color-text, #2e2a26) 8%, transparent);
+  color: var(--color-text, #2e2a26);
+}
+
+.ks-dock-drag-handle:active,
+[data-ks-dock-dragging="true"] .ks-dock-drag-handle {
+  cursor: grabbing;
+  opacity: 1;
+  color: var(--kt-color-iolite, #5a4fcf);
+}
+
 .ks-dock-icon-btn {
   height: 1.75rem;
   width: 1.75rem;

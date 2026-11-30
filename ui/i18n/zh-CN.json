@@ -54,6 +54,7 @@
   "skin.floatReadabilityLabel": "清晰度",
   "skin.floatBlurLabel": "模糊",
   "skin.floatQuickImport": "导入 .zip / .css",
+  "skin.dockDragHandle": "拖动移动悬浮栏 · 双击复位",
   "skin.customDirHint": "自定义皮肤目录：{path}",
   "skin.confirmDelete": "确定删除自定义皮肤“{name}”吗？这将从自定义皮肤目录移除该文件夹。",
   "skin.confirmDeleteTitle": "删除自定义皮肤",

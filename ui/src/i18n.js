@@ -69,6 +69,7 @@ export const BUNDLES = Object.freeze({
     "skin.floatReadabilityLabel": "Clarity",
     "skin.floatBlurLabel": "Blur",
     "skin.floatQuickImport": "Import .zip / .css",
+    "skin.dockDragHandle": "Drag to move dock · Double-click to reset",
     "skin.customDirHint": "Custom skin folder: {path}",
     "skin.confirmDelete":
       'Delete custom skin "{name}"? This removes its folder from your custom skins directory.',
@@ -228,6 +229,7 @@ export const BUNDLES = Object.freeze({
     "skin.floatReadabilityLabel": "清晰度",
     "skin.floatBlurLabel": "模糊",
     "skin.floatQuickImport": "导入 .zip / .css",
+    "skin.dockDragHandle": "拖动移动悬浮栏 · 双击复位",
     "skin.customDirHint": "自定义皮肤目录：{path}",
     "skin.confirmDelete":
       "确定删除自定义皮肤“{name}”吗？这将从自定义皮肤目录移除该文件夹。",
@@ -388,6 +390,7 @@ export const BUNDLES = Object.freeze({
     "skin.floatReadabilityLabel": "清晰度",
     "skin.floatBlurLabel": "模糊",
     "skin.floatQuickImport": "匯入 .zip / .css",
+    "skin.dockDragHandle": "拖曳移動懸浮列 · 雙擊重設",
     "skin.customDirHint": "自訂皮膚目錄：{path}",
     "skin.confirmDelete":
       "確定要刪除自訂皮膚「{name}」嗎？這將從自訂皮膚目錄移除該資料夾。",

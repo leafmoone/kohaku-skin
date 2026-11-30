@@ -29,6 +29,11 @@ import {
 const SVG_NS = "http://www.w3.org/2000/svg"
 const OWNS_ESC_SELECTOR =
   "input, textarea, select, [contenteditable='true'], [role='dialog'], .el-overlay, .el-popper"
+const DOCK_POS_STORAGE_KEY = "kohaku_skin.v2_dock_pos"
+const DEFAULT_DOCK_RIGHT_PX = 16
+const DEFAULT_DOCK_BOTTOM_PX = 96
+const DOCK_SAFE_MARGIN_PX = 8
+const DOCK_COMPOSER_GAP_PX = 12
 
 /**
  * Create a reactive panel control shared between the stage component, status item, command handler, and dispose hook.
@@ -124,6 +129,289 @@ function buildDockIconSvg(doc) {
     svg.appendChild(pathEl)
   }
   return svg
+}
+
+/**
+ * Build a crisp 6-dot vertical grip SVG for the v2-dock drag handle.
+ */
+function buildGripIconSvg(doc) {
+  const svg = createSvgNode(doc, "svg")
+  svg.setAttribute("viewBox", "0 0 12 16")
+  svg.setAttribute("width", "11")
+  svg.setAttribute("height", "14")
+  svg.setAttribute("fill", "currentColor")
+  svg.setAttribute("aria-hidden", "true")
+
+  const coords = [
+    [3.5, 3.5],
+    [8.5, 3.5],
+    [3.5, 8],
+    [8.5, 8],
+    [3.5, 12.5],
+    [8.5, 12.5],
+  ]
+  for (const [cx, cy] of coords) {
+    const circle = createSvgNode(doc, "circle")
+    circle.setAttribute("cx", String(cx))
+    circle.setAttribute("cy", String(cy))
+    circle.setAttribute("r", "1.2")
+    svg.appendChild(circle)
+  }
+  return svg
+}
+
+function hasClassToken(el, token) {
+  if (!el) return false
+  if (el.classList && typeof el.classList.contains === "function") {
+    return el.classList.contains(token)
+  }
+  const className = typeof el.className === "string" ? el.className : ""
+  return className.split(/\s+/).includes(token)
+}
+
+/**
+ * Resolve the outer absolute-positioned host container of [data-test="v2-dock"]
+ * (in KT ChatTab.vue: `<div class="absolute right-4 bottom-24 z-30 ...">`).
+ */
+export function findDockPositionHost(dockEl) {
+  if (!dockEl) return null
+  let cur = dockEl.parentElement || dockEl.parentNode || null
+  let depth = 0
+  while (cur && depth < 5) {
+    if (hasClassToken(cur, "absolute") || hasClassToken(cur, "bottom-24")) {
+      return cur
+    }
+    if (cur.style && cur.style.position === "absolute") {
+      return cur
+    }
+    cur = cur.parentElement || cur.parentNode || null
+    depth += 1
+  }
+  return dockEl
+}
+
+/**
+ * Read saved { rightPx, bottomPx } dock coordinates from storage safely.
+ */
+export function readSavedDockPos(storage) {
+  if (!storage || typeof storage.getItem !== "function") return null
+  try {
+    const raw = storage.getItem(DOCK_POS_STORAGE_KEY)
+    if (!raw || typeof raw !== "string") return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return null
+    const rightPx = Number(parsed.rightPx)
+    const bottomPx = Number(parsed.bottomPx)
+    if (!Number.isFinite(rightPx) || !Number.isFinite(bottomPx)) return null
+    return {
+      rightPx: Math.round(rightPx),
+      bottomPx: Math.round(bottomPx),
+    }
+  } catch (_err) {
+    return null
+  }
+}
+
+/**
+ * Persist { rightPx, bottomPx } dock coordinates into storage safely.
+ */
+export function writeSavedDockPos(storage, pos) {
+  if (!storage || typeof storage.setItem !== "function" || !pos) return
+  try {
+    storage.setItem(
+      DOCK_POS_STORAGE_KEY,
+      JSON.stringify({
+        rightPx: Math.round(Number(pos.rightPx) || 0),
+        bottomPx: Math.round(Number(pos.bottomPx) || 0),
+      }),
+    )
+  } catch (_err) {
+    // Ignore storage quota or private-mode failures.
+  }
+}
+
+/**
+ * Clear saved dock position from storage safely.
+ */
+export function clearSavedDockPos(storage) {
+  if (!storage || typeof storage.removeItem !== "function") return
+  try {
+    storage.removeItem(DOCK_POS_STORAGE_KEY)
+  } catch (_err) {
+    // Ignore storage failures.
+  }
+}
+
+function measureComposerOverlapRect(doc, hostEl) {
+  let col = null
+  if (hostEl && typeof hostEl.closest === "function") {
+    col = hostEl.closest(".flex-1") || hostEl.closest(".kt-v2") || null
+  }
+  const searchRoot = col && typeof col.querySelector === "function" ? col : doc
+  if (!searchRoot || typeof searchRoot.querySelector !== "function") return null
+
+  const barEl =
+    searchRoot.querySelector(".kt-v2-chatcol > .shrink-0") ||
+    searchRoot.querySelector(".kt-v2-chatcol .shrink-0") ||
+    searchRoot.querySelector(".kt-chat-composer")
+  if (!barEl) return null
+
+  let barHeight = 0
+  if (Number(barEl.offsetHeight) > 0) {
+    barHeight = Math.round(Number(barEl.offsetHeight))
+  } else if (typeof barEl.getBoundingClientRect === "function") {
+    const barRect = barEl.getBoundingClientRect()
+    if (barRect && Number.isFinite(barRect.height) && barRect.height > 0) {
+      barHeight = Math.round(Number(barRect.height))
+    }
+  }
+
+  const cardEl =
+    (typeof barEl.querySelector === "function" &&
+      (barEl.querySelector(".kt-v2-read") || barEl.querySelector(".kt-chat-composer") || barEl.querySelector("textarea"))) ||
+    barEl
+
+  if (typeof cardEl.getBoundingClientRect === "function") {
+    const r = cardEl.getBoundingClientRect()
+    if (r && Number.isFinite(r.left) && Number.isFinite(r.right) && (r.width > 0 || barHeight > 0)) {
+      return {
+        height: barHeight > 0 ? barHeight : Math.round(Number(r.height) || 0),
+        left: r.left,
+        right: r.right,
+      }
+    }
+  }
+
+  return barHeight > 0 ? { height: barHeight, left: null, right: null } : null
+}
+
+/**
+ * Locate the bottom composer wrapper in the same chat column (or document)
+ * and return its visible height in pixels.
+ */
+export function measureComposerBarHeight(doc, hostEl) {
+  const info = measureComposerOverlapRect(doc, hostEl)
+  if (info && info.height > 0) return info.height
+
+  let col = null
+  if (hostEl && typeof hostEl.closest === "function") {
+    col = hostEl.closest(".flex-1") || hostEl.closest(".kt-v2") || null
+  }
+  const searchRoot = col && typeof col.querySelector === "function" ? col : doc
+  if (!searchRoot || typeof searchRoot.querySelector !== "function") return 0
+
+  const textarea = searchRoot.querySelector(".kt-v2-chatcol textarea") || searchRoot.querySelector("textarea")
+  if (textarea) {
+    let cur = textarea
+    for (let i = 0; i < 6 && cur; i += 1) {
+      if (hasClassToken(cur, "shrink-0") || hasClassToken(cur, "kt-chat-composer")) {
+        const h = Number(cur.offsetHeight)
+        if (Number.isFinite(h) && h > 0) return Math.round(h)
+        if (typeof cur.getBoundingClientRect === "function") {
+          const rect = cur.getBoundingClientRect()
+          if (rect && Number.isFinite(rect.height) && rect.height > 0) {
+            return Math.round(rect.height)
+          }
+        }
+      }
+      cur = cur.parentElement || cur.parentNode || null
+    }
+    const taHeight = Number(textarea.offsetHeight)
+    if (Number.isFinite(taHeight) && taHeight > 0) return Math.round(taHeight + 48)
+  }
+
+  return 0
+}
+
+function doesDockOverlapComposerX(rightPx, bounds, hostSize, composerInfo) {
+  if (!composerInfo || composerInfo.height <= 0) return false
+  if (composerInfo.left !== null && composerInfo.right !== null && bounds.rect) {
+    const dockRight = bounds.rect.right - rightPx
+    const dockLeft = dockRight - hostSize.width
+    return dockRight > composerInfo.left - 8 && dockLeft < composerInfo.right + 8
+  }
+  return rightPx >= DEFAULT_DOCK_RIGHT_PX && rightPx < (bounds.width || 1280) - 40
+}
+
+function resolveContainerBounds(hostEl, doc, win) {
+  const vw = Number(win && win.innerWidth) || 1280
+  const vh = Number(win && win.innerHeight) || 800
+  const offsetParent = hostEl ? hostEl.offsetParent || hostEl.parentElement || null : null
+  if (offsetParent && typeof offsetParent.getBoundingClientRect === "function") {
+    const box = offsetParent.getBoundingClientRect()
+    if (box && box.width > 120 && box.height > 120) {
+      return { width: Math.round(box.width), height: Math.round(box.height), rect: box }
+    }
+  }
+  const docEl = doc && doc.documentElement
+  const w = Number(docEl && docEl.clientWidth) || vw
+  const h = Number(docEl && docEl.clientHeight) || vh
+  return { width: w, height: h, rect: { left: 0, top: 0, right: w, bottom: h, width: w, height: h } }
+}
+
+function resolveHostSize(hostEl) {
+  if (!hostEl) return { width: 160, height: 38 }
+  const w = Number(hostEl.offsetWidth)
+  const h = Number(hostEl.offsetHeight)
+  if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+    return { width: Math.round(w), height: Math.round(h) }
+  }
+  if (typeof hostEl.getBoundingClientRect === "function") {
+    const r = hostEl.getBoundingClientRect()
+    if (r && (r.width > 0 || r.height > 0)) {
+      return { width: Math.max(48, Math.round(r.width)), height: Math.max(28, Math.round(r.height)) }
+    }
+  }
+  return { width: 160, height: 38 }
+}
+
+/**
+ * Clamp rightPx and bottomPx inside container bounds while respecting the composer avoidance floor.
+ */
+export function clampDockPosition(rawRightPx, rawBottomPx, bounds, hostSize, minBottomPx) {
+  const maxRight = Math.max(DOCK_SAFE_MARGIN_PX, (bounds.width || 1280) - (hostSize.width || 48) - DOCK_SAFE_MARGIN_PX)
+  const maxBottom = Math.max(DOCK_SAFE_MARGIN_PX, (bounds.height || 800) - (hostSize.height || 32) - DOCK_SAFE_MARGIN_PX)
+  const rightPx = clampNumber(rawRightPx, DOCK_SAFE_MARGIN_PX, maxRight, DEFAULT_DOCK_RIGHT_PX)
+  const floorBottom = Math.min(maxBottom, Math.max(DOCK_SAFE_MARGIN_PX, Number(minBottomPx) || DOCK_SAFE_MARGIN_PX))
+  const bottomPx = clampNumber(rawBottomPx, floorBottom, maxBottom, Math.max(DEFAULT_DOCK_BOTTOM_PX, floorBottom))
+  return {
+    rightPx: Math.round(rightPx),
+    bottomPx: Math.round(bottomPx),
+  }
+}
+
+/**
+ * Apply saved or default auto-avoidance position onto the v2-dock position host container.
+ */
+export function applyDockHostPosition(dockEl, doc, win, storage) {
+  const hostEl = findDockPositionHost(dockEl)
+  if (!hostEl || !hostEl.style) return null
+  const saved = readSavedDockPos(storage)
+  const composerInfo = measureComposerOverlapRect(doc, hostEl)
+  const composerHeight = composerInfo && composerInfo.height > 0 ? composerInfo.height : measureComposerBarHeight(doc, hostEl)
+  const bounds = resolveContainerBounds(hostEl, doc, win)
+  const hostSize = resolveHostSize(hostEl)
+  const composerAvoidBottom = composerHeight > 0 ? composerHeight + DOCK_COMPOSER_GAP_PX : DEFAULT_DOCK_BOTTOM_PX
+  const defaultMinBottom = Math.max(DEFAULT_DOCK_BOTTOM_PX, composerAvoidBottom)
+
+  let targetRight = DEFAULT_DOCK_RIGHT_PX
+  let targetBottom = defaultMinBottom
+  let effectiveMinBottom = defaultMinBottom
+
+  if (saved) {
+    targetRight = saved.rightPx
+    targetBottom = saved.bottomPx
+    const overlapsX = doesDockOverlapComposerX(targetRight, bounds, hostSize, composerInfo || { height: composerHeight, left: null, right: null })
+    effectiveMinBottom = overlapsX && composerHeight > 0 ? composerAvoidBottom : DOCK_SAFE_MARGIN_PX
+  }
+
+  const clamped = clampDockPosition(targetRight, targetBottom, bounds, hostSize, effectiveMinBottom)
+  hostEl.style.right = `${clamped.rightPx}px`
+  hostEl.style.bottom = `${clamped.bottomPx}px`
+  if (typeof hostEl.setAttribute === "function") {
+    hostEl.setAttribute("data-ks-dock-custom-pos", saved ? "true" : "false")
+  }
+  return clamped
 }
 
 /**
@@ -256,13 +544,18 @@ export function computePopoverStyle(doc, win, anchorEl) {
 }
 
 /**
- * Inject standalone icon-only skin buttons into all [data-test="v2-dock"] pill bars
+ * Inject standalone icon-only skin buttons and a 6-dot drag handle into all [data-test="v2-dock"] pill bars
  * before pillBar.firstChild so Vue 3 fragment anchors are untouched.
  */
 export function syncDockButtons(doc, options) {
   if (!doc || typeof doc.querySelectorAll !== "function") return []
   const docks = doc.querySelectorAll('[data-test="v2-dock"]')
   const buttons = []
+  const winRef = (options && options.win) || (typeof window !== "undefined" ? window : null)
+  const storageRef =
+    (options && options.storage) ||
+    (winRef && typeof winRef.localStorage === "object" ? winRef.localStorage : null)
+  const dragTitle = (options && options.dragTitle) || "Drag to move dock · Double-click to reset"
 
   for (const dockEl of docks) {
     const pillBar = findDockPillBar(dockEl)
@@ -277,11 +570,142 @@ export function syncDockButtons(doc, options) {
       }
     }
 
+    let handleEl = null
     let btnEl = null
     if (!slotEl) {
       slotEl = doc.createElement("span")
       slotEl.className = "ks-dock-slot"
       slotEl.setAttribute("data-test", "ks-dock-slot")
+
+      handleEl = doc.createElement("button")
+      handleEl.type = "button"
+      handleEl.className = "ks-dock-drag-handle"
+      handleEl.setAttribute("data-test", "ks-dock-drag-handle")
+      handleEl.appendChild(buildGripIconSvg(doc))
+
+      const bindDragEvents = () => {
+        let dragSession = null
+
+        const onMove = (moveEv) => {
+          if (!dragSession || !moveEv) return
+          const cx = Number(moveEv.clientX)
+          const cy = Number(moveEv.clientY)
+          if (!Number.isFinite(cx) || !Number.isFinite(cy)) return
+          const dx = cx - dragSession.startX
+          const dy = cy - dragSession.startY
+          if (!dragSession.moved && Math.abs(dx) + Math.abs(dy) >= 2) {
+            dragSession.moved = true
+            dragSession.hostEl.setAttribute("data-ks-dock-dragging", "true")
+          }
+          const rawRight = dragSession.startRight - dx
+          const rawBottom = dragSession.startBottom - dy
+          const composerInfo = measureComposerOverlapRect(doc, dragSession.hostEl)
+          const composerHeight =
+            composerInfo && composerInfo.height > 0
+              ? composerInfo.height
+              : measureComposerBarHeight(doc, dragSession.hostEl)
+          const overlapsX = doesDockOverlapComposerX(
+            rawRight,
+            dragSession.bounds,
+            dragSession.hostSize,
+            composerInfo || { height: composerHeight, left: null, right: null },
+          )
+          const minBottom =
+            overlapsX && composerHeight > 0 ? composerHeight + DOCK_COMPOSER_GAP_PX : DOCK_SAFE_MARGIN_PX
+          const nextPos = clampDockPosition(
+            rawRight,
+            rawBottom,
+            dragSession.bounds,
+            dragSession.hostSize,
+            minBottom,
+          )
+          dragSession.lastPos = nextPos
+          dragSession.hostEl.style.right = `${nextPos.rightPx}px`
+          dragSession.hostEl.style.bottom = `${nextPos.bottomPx}px`
+          if (typeof options.onReposition === "function") {
+            options.onReposition(nextPos)
+          }
+        }
+
+        const onUp = () => {
+          if (!dragSession) return
+          const finished = dragSession
+          dragSession = null
+          if (typeof doc.removeEventListener === "function") {
+            doc.removeEventListener("pointermove", onMove, true)
+            doc.removeEventListener("pointerup", onUp, true)
+            doc.removeEventListener("pointercancel", onUp, true)
+          }
+          if (typeof finished.hostEl.removeAttribute === "function") {
+            finished.hostEl.removeAttribute("data-ks-dock-dragging")
+          }
+          if (finished.moved && finished.lastPos) {
+            writeSavedDockPos(storageRef, finished.lastPos)
+            if (typeof finished.hostEl.setAttribute === "function") {
+              finished.hostEl.setAttribute("data-ks-dock-custom-pos", "true")
+            }
+            if (typeof options.onReposition === "function") {
+              options.onReposition(finished.lastPos)
+            }
+          }
+        }
+
+        if (typeof handleEl.addEventListener === "function") {
+          handleEl.addEventListener("pointerdown", (downEv) => {
+            if (!downEv || (downEv.button !== undefined && downEv.button !== 0)) return
+            if (typeof downEv.preventDefault === "function") downEv.preventDefault()
+            if (typeof downEv.stopPropagation === "function") downEv.stopPropagation()
+            const hostEl = findDockPositionHost(dockEl)
+            if (!hostEl) return
+            const bounds = resolveContainerBounds(hostEl, doc, winRef)
+            const hostSize = resolveHostSize(hostEl)
+            const curPos = applyDockHostPosition(dockEl, doc, winRef, storageRef) || {
+              rightPx: DEFAULT_DOCK_RIGHT_PX,
+              bottomPx: DEFAULT_DOCK_BOTTOM_PX,
+            }
+            if (typeof handleEl.setPointerCapture === "function" && downEv.pointerId !== undefined) {
+              try {
+                handleEl.setPointerCapture(downEv.pointerId)
+              } catch (_captureErr) {
+                // Ignore synthetic pointer ids without active capture support.
+              }
+            }
+            dragSession = {
+              hostEl,
+              startX: Number(downEv.clientX) || 0,
+              startY: Number(downEv.clientY) || 0,
+              startRight: curPos.rightPx,
+              startBottom: curPos.bottomPx,
+              bounds,
+              hostSize,
+              moved: false,
+              lastPos: curPos,
+            }
+            if (typeof doc.addEventListener === "function") {
+              doc.addEventListener("pointermove", onMove, true)
+              doc.addEventListener("pointerup", onUp, true)
+              doc.addEventListener("pointercancel", onUp, true)
+            }
+          })
+
+          handleEl.addEventListener("click", (clickEv) => {
+            if (clickEv && typeof clickEv.stopPropagation === "function") {
+              clickEv.stopPropagation()
+            }
+          })
+
+          handleEl.addEventListener("dblclick", (dblEv) => {
+            if (dblEv && typeof dblEv.preventDefault === "function") dblEv.preventDefault()
+            if (dblEv && typeof dblEv.stopPropagation === "function") dblEv.stopPropagation()
+            clearSavedDockPos(storageRef)
+            const resetPos = applyDockHostPosition(dockEl, doc, winRef, storageRef)
+            if (typeof options.onReposition === "function") {
+              options.onReposition(resetPos)
+            }
+          })
+        }
+      }
+      bindDragEvents()
 
       btnEl = doc.createElement("button")
       btnEl.type = "button"
@@ -298,6 +722,7 @@ export function syncDockButtons(doc, options) {
       if (typeof btnEl.addEventListener === "function") {
         btnEl.addEventListener("click", handleClick)
       }
+      slotEl.appendChild(handleEl)
       slotEl.appendChild(btnEl)
 
       if (pillBar.firstChild) {
@@ -306,10 +731,19 @@ export function syncDockButtons(doc, options) {
         pillBar.appendChild(slotEl)
       }
     } else {
+      handleEl =
+        typeof slotEl.querySelector === "function"
+          ? slotEl.querySelector('[data-test="ks-dock-drag-handle"]')
+          : (slotEl.children && slotEl.children[0]) || null
       btnEl =
         typeof slotEl.querySelector === "function"
           ? slotEl.querySelector('[data-test="ks-dock-btn"]')
-          : (slotEl.children && slotEl.children[0]) || null
+          : (slotEl.children && (slotEl.children[1] || slotEl.children[0])) || null
+    }
+
+    if (handleEl) {
+      handleEl.setAttribute("title", dragTitle)
+      handleEl.setAttribute("aria-label", dragTitle)
     }
 
     if (btnEl) {
@@ -319,6 +753,8 @@ export function syncDockButtons(doc, options) {
       btnEl.setAttribute("aria-expanded", options.open ? "true" : "false")
       buttons.push(btnEl)
     }
+
+    applyDockHostPosition(dockEl, doc, winRef, storageRef)
   }
 
   return buttons
@@ -438,6 +874,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       let activeAnchorEl = null
       let sliderCommitTimer = null
       let mutationObserver = null
+      let resizeObserver = null
+      const observedComposerEls = new Set()
       let pendingRafId = null
       let listenersBound = false
 
@@ -496,14 +934,66 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         toggleFromAnchor(anchorEl || activeAnchorEl)
       })
 
+      function refreshAllDockPositions() {
+        if (!docRef || typeof docRef.querySelectorAll !== "function") return
+        const storageRef = winRef && typeof winRef.localStorage === "object" ? winRef.localStorage : null
+        for (const dockEl of docRef.querySelectorAll('[data-test="v2-dock"]')) {
+          applyDockHostPosition(dockEl, docRef, winRef, storageRef)
+        }
+        if (open.value) {
+          refreshPopoverPosition()
+        }
+      }
+
+      function observeComposerHeight() {
+        if (!docRef || typeof ResizeObserver === "undefined" || typeof docRef.querySelectorAll !== "function") {
+          return
+        }
+        const targets = Array.from(docRef.querySelectorAll(".kt-v2-chatcol > .shrink-0"))
+        if (targets.length === 0) {
+          for (const el of docRef.querySelectorAll(".kt-v2-chatcol .shrink-0")) {
+            targets.push(el)
+          }
+        }
+        if (
+          targets.length === observedComposerEls.size &&
+          targets.every((el) => observedComposerEls.has(el))
+        ) {
+          return
+        }
+        if (resizeObserver) {
+          resizeObserver.disconnect()
+          resizeObserver = null
+        }
+        observedComposerEls.clear()
+        if (targets.length === 0) return
+        resizeObserver = new ResizeObserver(() => {
+          refreshAllDockPositions()
+        })
+        for (const el of targets) {
+          observedComposerEls.add(el)
+          resizeObserver.observe(el)
+        }
+      }
+
       function syncAllDocks() {
         if (!docRef) return
+        const storageRef = winRef && typeof winRef.localStorage === "object" ? winRef.localStorage : null
         syncDockButtons(docRef, {
           active: Boolean(open.value || skinEnabled.value),
           open: Boolean(open.value),
           title: tr("skin.floatTitle", {}),
+          dragTitle: tr("skin.dockDragHandle", {}),
+          win: winRef,
+          storage: storageRef,
           onToggle: toggleFromAnchor,
+          onReposition: () => {
+            if (open.value) {
+              refreshPopoverPosition()
+            }
+          },
         })
+        observeComposerHeight()
         syncSettingsHostLabels(docRef, tr("skin.title", {}))
         showFallbackFab.value = shouldShowFallbackFab(docRef)
       }
@@ -553,6 +1043,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
 
       function onWindowResize() {
         if (docRef) {
+          refreshAllDockPositions()
           showFallbackFab.value = shouldShowFallbackFab(docRef)
         }
         if (open.value) {
@@ -565,6 +1056,11 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
           winRef.cancelAnimationFrame(pendingRafId)
           pendingRafId = null
         }
+        if (resizeObserver !== null) {
+          resizeObserver.disconnect()
+          resizeObserver = null
+        }
+        observedComposerEls.clear()
         if (mutationObserver !== null) {
           mutationObserver.disconnect()
           mutationObserver = null

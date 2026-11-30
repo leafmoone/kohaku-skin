@@ -54,6 +54,7 @@
   "skin.floatReadabilityLabel": "清晰度",
   "skin.floatBlurLabel": "模糊",
   "skin.floatQuickImport": "匯入 .zip / .css",
+  "skin.dockDragHandle": "拖曳移動懸浮列 · 雙擊重設",
   "skin.customDirHint": "自訂皮膚目錄：{path}",
   "skin.confirmDelete": "確定要刪除自訂皮膚「{name}」嗎？這將從自訂皮膚目錄移除該資料夾。",
   "skin.confirmDeleteTitle": "刪除自訂皮膚",
