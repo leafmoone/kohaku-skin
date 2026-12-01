@@ -242,7 +242,61 @@ export function clearSavedDockPos(storage) {
   }
 }
 
-function measureComposerOverlapRect(doc, hostEl) {
+/**
+ * Resolve the effective CSS zoom factor applied to an element or document root.
+ * Prefers Chromium's native element.currentCSSZoom (aligned with KT's popperZoom.js),
+ * then falls back to documentElement inline or computed style.zoom, defaulting to 1.
+ */
+export function resolveCssZoom(el, doc, win) {
+  const parsePositiveZoom = (raw) => {
+    if (typeof raw === "number") {
+      return Number.isFinite(raw) && raw > 0 ? raw : null
+    }
+    if (typeof raw === "string") {
+      const text = raw.trim()
+      if (!text || text === "normal") return null
+      if (text.endsWith("%")) {
+        const pct = Number(text.slice(0, -1))
+        return Number.isFinite(pct) && pct > 0 ? pct / 100 : null
+      }
+      const num = Number(text)
+      return Number.isFinite(num) && num > 0 ? num : null
+    }
+    return null
+  }
+
+  if (el && el.currentCSSZoom !== undefined) {
+    const direct = parsePositiveZoom(el.currentCSSZoom)
+    if (direct !== null) return direct
+  }
+
+  const rootEl = doc && doc.documentElement ? doc.documentElement : null
+  if (rootEl && rootEl.currentCSSZoom !== undefined) {
+    const rootDirect = parsePositiveZoom(rootEl.currentCSSZoom)
+    if (rootDirect !== null) return rootDirect
+  }
+
+  if (rootEl && rootEl.style && rootEl.style.zoom !== undefined && rootEl.style.zoom !== "") {
+    const inlineZoom = parsePositiveZoom(rootEl.style.zoom)
+    if (inlineZoom !== null) return inlineZoom
+  }
+
+  if (rootEl && win && typeof win.getComputedStyle === "function") {
+    try {
+      const computedStyle = win.getComputedStyle(rootEl)
+      if (computedStyle && computedStyle.zoom !== undefined) {
+        const computedZoom = parsePositiveZoom(computedStyle.zoom)
+        if (computedZoom !== null) return computedZoom
+      }
+    } catch (_err) {
+      // Ignore synthetic window/document environments without computed style support.
+    }
+  }
+
+  return 1
+}
+
+function measureComposerOverlapRect(doc, hostEl, win) {
   let col = null
   if (hostEl && typeof hostEl.closest === "function") {
     col = hostEl.closest(".flex-1") || hostEl.closest(".kt-v2") || null
@@ -256,13 +310,14 @@ function measureComposerOverlapRect(doc, hostEl) {
     searchRoot.querySelector(".kt-chat-composer")
   if (!barEl) return null
 
+  const barZoom = resolveCssZoom(barEl, doc, win)
   let barHeight = 0
   if (Number(barEl.offsetHeight) > 0) {
     barHeight = Math.round(Number(barEl.offsetHeight))
   } else if (typeof barEl.getBoundingClientRect === "function") {
     const barRect = barEl.getBoundingClientRect()
     if (barRect && Number.isFinite(barRect.height) && barRect.height > 0) {
-      barHeight = Math.round(Number(barRect.height))
+      barHeight = Math.round(Number(barRect.height) / barZoom)
     }
   }
 
@@ -273,11 +328,12 @@ function measureComposerOverlapRect(doc, hostEl) {
 
   if (typeof cardEl.getBoundingClientRect === "function") {
     const r = cardEl.getBoundingClientRect()
+    const cardZoom = resolveCssZoom(cardEl, doc, win)
     if (r && Number.isFinite(r.left) && Number.isFinite(r.right) && (r.width > 0 || barHeight > 0)) {
       return {
-        height: barHeight > 0 ? barHeight : Math.round(Number(r.height) || 0),
-        left: r.left,
-        right: r.right,
+        height: barHeight > 0 ? barHeight : Math.round((Number(r.height) || 0) / cardZoom),
+        left: r.left / cardZoom,
+        right: r.right / cardZoom,
       }
     }
   }
@@ -287,10 +343,10 @@ function measureComposerOverlapRect(doc, hostEl) {
 
 /**
  * Locate the bottom composer wrapper in the same chat column (or document)
- * and return its visible height in pixels.
+ * and return its visible height in CSS pixels.
  */
-export function measureComposerBarHeight(doc, hostEl) {
-  const info = measureComposerOverlapRect(doc, hostEl)
+export function measureComposerBarHeight(doc, hostEl, win) {
+  const info = measureComposerOverlapRect(doc, hostEl, win)
   if (info && info.height > 0) return info.height
 
   let col = null
@@ -309,8 +365,9 @@ export function measureComposerBarHeight(doc, hostEl) {
         if (Number.isFinite(h) && h > 0) return Math.round(h)
         if (typeof cur.getBoundingClientRect === "function") {
           const rect = cur.getBoundingClientRect()
+          const curZoom = resolveCssZoom(cur, doc, win)
           if (rect && Number.isFinite(rect.height) && rect.height > 0) {
-            return Math.round(rect.height)
+            return Math.round(rect.height / curZoom)
           }
         }
       }
@@ -334,22 +391,34 @@ function doesDockOverlapComposerX(rightPx, bounds, hostSize, composerInfo) {
 }
 
 function resolveContainerBounds(hostEl, doc, win) {
-  const vw = Number(win && win.innerWidth) || 1280
-  const vh = Number(win && win.innerHeight) || 800
+  const rootZoom = resolveCssZoom(hostEl, doc, win)
+  const vw = (Number(win && win.innerWidth) || 1280) / rootZoom
+  const vh = (Number(win && win.innerHeight) || 800) / rootZoom
   const offsetParent = hostEl ? hostEl.offsetParent || hostEl.parentElement || null : null
   if (offsetParent && typeof offsetParent.getBoundingClientRect === "function") {
     const box = offsetParent.getBoundingClientRect()
-    if (box && box.width > 120 && box.height > 120) {
-      return { width: Math.round(box.width), height: Math.round(box.height), rect: box }
+    const parentZoom = resolveCssZoom(offsetParent, doc, win)
+    const cssWidth = box && Number.isFinite(box.width) ? box.width / parentZoom : 0
+    const cssHeight = box && Number.isFinite(box.height) ? box.height / parentZoom : 0
+    if (cssWidth > 120 && cssHeight > 120) {
+      const normalizedRect = {
+        left: (Number(box.left) || 0) / parentZoom,
+        top: (Number(box.top) || 0) / parentZoom,
+        right: (Number(box.right) || 0) / parentZoom,
+        bottom: (Number(box.bottom) || 0) / parentZoom,
+        width: cssWidth,
+        height: cssHeight,
+      }
+      return { width: Math.round(cssWidth), height: Math.round(cssHeight), rect: normalizedRect }
     }
   }
   const docEl = doc && doc.documentElement
-  const w = Number(docEl && docEl.clientWidth) || vw
-  const h = Number(docEl && docEl.clientHeight) || vh
+  const w = Number(docEl && docEl.clientWidth) || Math.round(vw)
+  const h = Number(docEl && docEl.clientHeight) || Math.round(vh)
   return { width: w, height: h, rect: { left: 0, top: 0, right: w, bottom: h, width: w, height: h } }
 }
 
-function resolveHostSize(hostEl) {
+function resolveHostSize(hostEl, doc, win) {
   if (!hostEl) return { width: 160, height: 38 }
   const w = Number(hostEl.offsetWidth)
   const h = Number(hostEl.offsetHeight)
@@ -358,8 +427,12 @@ function resolveHostSize(hostEl) {
   }
   if (typeof hostEl.getBoundingClientRect === "function") {
     const r = hostEl.getBoundingClientRect()
+    const hostZoom = resolveCssZoom(hostEl, doc, win)
     if (r && (r.width > 0 || r.height > 0)) {
-      return { width: Math.max(48, Math.round(r.width)), height: Math.max(28, Math.round(r.height)) }
+      return {
+        width: Math.max(48, Math.round(r.width / hostZoom)),
+        height: Math.max(28, Math.round(r.height / hostZoom)),
+      }
     }
   }
   return { width: 160, height: 38 }
@@ -387,10 +460,10 @@ export function applyDockHostPosition(dockEl, doc, win, storage) {
   const hostEl = findDockPositionHost(dockEl)
   if (!hostEl || !hostEl.style) return null
   const saved = readSavedDockPos(storage)
-  const composerInfo = measureComposerOverlapRect(doc, hostEl)
-  const composerHeight = composerInfo && composerInfo.height > 0 ? composerInfo.height : measureComposerBarHeight(doc, hostEl)
+  const composerInfo = measureComposerOverlapRect(doc, hostEl, win)
+  const composerHeight = composerInfo && composerInfo.height > 0 ? composerInfo.height : measureComposerBarHeight(doc, hostEl, win)
   const bounds = resolveContainerBounds(hostEl, doc, win)
-  const hostSize = resolveHostSize(hostEl)
+  const hostSize = resolveHostSize(hostEl, doc, win)
   const composerAvoidBottom = composerHeight > 0 ? composerHeight + DOCK_COMPOSER_GAP_PX : DEFAULT_DOCK_BOTTOM_PX
   const defaultMinBottom = Math.max(DEFAULT_DOCK_BOTTOM_PX, composerAvoidBottom)
 
@@ -528,13 +601,16 @@ export function computePopoverStyle(doc, win, anchorEl) {
   const resolved = resolvePopoverAnchor(doc, anchorEl)
   if (!resolved) return fallback
   const rect = resolved.rect
-  const vw = Number(win.innerWidth) || 1280
-  const vh = Number(win.innerHeight) || 800
+  const zoom = resolveCssZoom(resolved.el, doc, win)
+  const vw = (Number(win.innerWidth) || 1280) / zoom
+  const vh = (Number(win.innerHeight) || 800) / zoom
+  const anchorRight = (Number(rect.right) || 0) / zoom
+  const anchorTop = (Number(rect.top) || 0) / zoom
   const popoverWidth = Math.min(352, Math.max(240, vw - 24))
   const maxRight = Math.max(12, vw - popoverWidth - 12)
-  const rightPx = Math.max(12, Math.min(maxRight, Math.round(vw - rect.right)))
+  const rightPx = Math.max(12, Math.min(maxRight, Math.round(vw - anchorRight)))
   const maxBottom = Math.max(16, vh - 120)
-  const bottomPx = Math.max(16, Math.min(maxBottom, Math.round(vh - rect.top + 8)))
+  const bottomPx = Math.max(16, Math.min(maxBottom, Math.round(vh - anchorTop + 8)))
   return {
     position: "fixed",
     zIndex: "2450",
@@ -591,19 +667,20 @@ export function syncDockButtons(doc, options) {
           const cx = Number(moveEv.clientX)
           const cy = Number(moveEv.clientY)
           if (!Number.isFinite(cx) || !Number.isFinite(cy)) return
-          const dx = cx - dragSession.startX
-          const dy = cy - dragSession.startY
+          const zoom = resolveCssZoom(dragSession.hostEl, doc, winRef)
+          const dx = (cx - dragSession.startX) / zoom
+          const dy = (cy - dragSession.startY) / zoom
           if (!dragSession.moved && Math.abs(dx) + Math.abs(dy) >= 2) {
             dragSession.moved = true
             dragSession.hostEl.setAttribute("data-ks-dock-dragging", "true")
           }
           const rawRight = dragSession.startRight - dx
           const rawBottom = dragSession.startBottom - dy
-          const composerInfo = measureComposerOverlapRect(doc, dragSession.hostEl)
+          const composerInfo = measureComposerOverlapRect(doc, dragSession.hostEl, winRef)
           const composerHeight =
             composerInfo && composerInfo.height > 0
               ? composerInfo.height
-              : measureComposerBarHeight(doc, dragSession.hostEl)
+              : measureComposerBarHeight(doc, dragSession.hostEl, winRef)
           const overlapsX = doesDockOverlapComposerX(
             rawRight,
             dragSession.bounds,
@@ -658,7 +735,7 @@ export function syncDockButtons(doc, options) {
             const hostEl = findDockPositionHost(dockEl)
             if (!hostEl) return
             const bounds = resolveContainerBounds(hostEl, doc, winRef)
-            const hostSize = resolveHostSize(hostEl)
+            const hostSize = resolveHostSize(hostEl, doc, winRef)
             const curPos = applyDockHostPosition(dockEl, doc, winRef, storageRef) || {
               rightPx: DEFAULT_DOCK_RIGHT_PX,
               bottomPx: DEFAULT_DOCK_BOTTOM_PX,
@@ -874,6 +951,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       let activeAnchorEl = null
       let sliderCommitTimer = null
       let mutationObserver = null
+      let rootZoomObserver = null
       let resizeObserver = null
       const observedComposerEls = new Set()
       let pendingRafId = null
@@ -1065,6 +1143,10 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
           mutationObserver.disconnect()
           mutationObserver = null
         }
+        if (rootZoomObserver !== null) {
+          rootZoomObserver.disconnect()
+          rootZoomObserver = null
+        }
         if (listenersBound) {
           if (winRef && typeof winRef.removeEventListener === "function") {
             winRef.removeEventListener("keydown", onDocumentKeydown, true)
@@ -1092,6 +1174,15 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
             scheduleDockSync()
           })
           mutationObserver.observe(docRef.body, { childList: true, subtree: true })
+        }
+        if (!rootZoomObserver && typeof MutationObserver !== "undefined" && docRef.documentElement) {
+          rootZoomObserver = new MutationObserver(() => {
+            refreshAllDockPositions()
+          })
+          rootZoomObserver.observe(docRef.documentElement, {
+            attributes: true,
+            attributeFilter: ["style"],
+          })
         }
         if (!listenersBound) {
           if (winRef && typeof winRef.addEventListener === "function") {
