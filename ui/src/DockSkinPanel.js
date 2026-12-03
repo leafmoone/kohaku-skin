@@ -951,6 +951,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       let activeAnchorEl = null
       let sliderCommitTimer = null
       let mutationObserver = null
+      let observingBody = false
+      let observedAncestorNodes = []
       let rootZoomObserver = null
       let resizeObserver = null
       const observedComposerEls = new Set()
@@ -1054,6 +1056,78 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         }
       }
 
+      function collectMountedVisiblePillBars() {
+        if (!docRef || typeof docRef.querySelectorAll !== "function") return []
+        const mountedBars = []
+        for (const dockEl of docRef.querySelectorAll('[data-test="v2-dock"]')) {
+          if (!isElementVisible(dockEl)) continue
+          const pillBar = findDockPillBar(dockEl)
+          if (!pillBar) continue
+          let hasSlot = false
+          for (const child of pillBar.children || []) {
+            const dt = typeof child.getAttribute === "function" ? child.getAttribute("data-test") : null
+            if (dt === "ks-dock-slot") {
+              hasSlot = true
+              break
+            }
+          }
+          if (hasSlot) {
+            mountedBars.push(pillBar)
+          }
+        }
+        return mountedBars
+      }
+
+      function configureDockObserver() {
+        if (!mutationObserver || !docRef) return
+        const mountedBars = collectMountedVisiblePillBars()
+        if (mountedBars.length === 0) {
+          if (!observingBody && docRef.body) {
+            mutationObserver.disconnect()
+            mutationObserver.observe(docRef.body, { childList: true, subtree: true })
+            observingBody = true
+            observedAncestorNodes = []
+          }
+          return
+        }
+
+        const chainSet = new Set()
+        for (const pillBar of mountedBars) {
+          let cur = pillBar
+          while (cur) {
+            if (!chainSet.has(cur)) {
+              chainSet.add(cur)
+            }
+            if (cur === docRef.body) break
+            cur = cur.parentNode
+          }
+        }
+        const nextNodes = Array.from(chainSet)
+        if (
+          !observingBody &&
+          nextNodes.length === observedAncestorNodes.length &&
+          nextNodes.every((node, idx) => node === observedAncestorNodes[idx])
+        ) {
+          return
+        }
+
+        mutationObserver.disconnect()
+        for (const node of nextNodes) {
+          if (node === docRef.body) {
+            mutationObserver.observe(node, { childList: true, subtree: false })
+          } else {
+            mutationObserver.observe(node, {
+              childList: true,
+              attributes: true,
+              attributeFilter: ["style", "class", "hidden", "aria-hidden"],
+              subtree: false,
+            })
+          }
+        }
+        observedAncestorNodes = nextNodes
+        observingBody = false
+      }
+
       function syncAllDocks() {
         if (!docRef) return
         const storageRef = winRef && typeof winRef.localStorage === "object" ? winRef.localStorage : null
@@ -1074,6 +1148,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         observeComposerHeight()
         syncSettingsHostLabels(docRef, tr("skin.title", {}))
         showFallbackFab.value = shouldShowFallbackFab(docRef)
+        configureDockObserver()
       }
 
       function scheduleDockSync() {
@@ -1143,6 +1218,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
           mutationObserver.disconnect()
           mutationObserver = null
         }
+        observingBody = false
+        observedAncestorNodes = []
         if (rootZoomObserver !== null) {
           rootZoomObserver.disconnect()
           rootZoomObserver = null
@@ -1168,13 +1245,12 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
 
       function startDomIntegration() {
         if (!docRef) return
-        syncAllDocks()
         if (!mutationObserver && typeof MutationObserver !== "undefined" && docRef.body) {
           mutationObserver = new MutationObserver(() => {
             scheduleDockSync()
           })
-          mutationObserver.observe(docRef.body, { childList: true, subtree: true })
         }
+        syncAllDocks()
         if (!rootZoomObserver && typeof MutationObserver !== "undefined" && docRef.documentElement) {
           rootZoomObserver = new MutationObserver(() => {
             refreshAllDockPositions()

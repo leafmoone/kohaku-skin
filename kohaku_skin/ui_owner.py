@@ -1,8 +1,11 @@
 """Package-wide UI owner for skin preferences and runtime state."""
 
+import asyncio
 import logging
+from copy import deepcopy
 from dataclasses import replace
 from threading import RLock
+from time import monotonic
 from typing import Literal
 
 from kohakuterrarium.api.ext import UICallContext
@@ -50,6 +53,9 @@ from .storage import (
 _LOG = logging.getLogger(__name__)
 _SKIN_UPLOAD_FORMATS: tuple[Literal["zip", "css"], ...] = ("zip", "css")
 STATE_LOCK = RLock()
+# StorageScope is frozen: its directories distinguish users, anonymous access and shared-write authority.
+_STATE_CACHE: dict[StorageScope, tuple[float, OwnerState]] = {}
+_STATE_TTL = 2.0
 
 
 def _active_state(pack: SkinPack | None) -> ActiveSkinState | None:
@@ -68,45 +74,78 @@ def _scope(context: UICallContext | None) -> StorageScope:
     return storage_scope(context.multi_user, context.user_id, context.is_admin)
 
 
+def invalidate_state_cache(scope: StorageScope | None) -> None:
+    with STATE_LOCK:
+        if scope is None:
+            _STATE_CACHE.clear()
+        else:
+            # Both permission views of the same user read the same preferences and private packs.
+            for key in tuple(_STATE_CACHE):
+                if key.user_dir == scope.user_dir and key.shared_skins == scope.shared_skins:
+                    del _STATE_CACHE[key]
+
+
+def _scan_state(scope: StorageScope) -> OwnerState:
+    preferences = load_preferences(scope)
+    skins = list_skins(scope)
+    intros = list_intros(scope)
+    intro_id = preferences.intro.active_intro_id
+    intro = intros.get(intro_id) if preferences.intro.enabled and intro_id is not None else None
+    active = None
+    if preferences.skin_enabled and preferences.active_skin_id is not None:
+        active = skins.get(preferences.active_skin_id)
+    return {
+        "preferences": preferences.to_state(),
+        "skins": [pack.manifest.to_state() for pack in skins.values()],
+        "active_skin_payload": _active_state(active),
+        "custom_skins_rel_hint": CUSTOM_SKINS_HINT,
+        "intros": [pack.manifest.to_state() for pack in intros.values()],
+        "active_intro_payload": intro.manifest.to_state() if intro is not None else None,
+        "custom_intros_rel_hint": CUSTOM_INTROS_HINT,
+    }
+
+
+def _cached_state(scope: StorageScope) -> OwnerState:
+    with STATE_LOCK:
+        entry = _STATE_CACHE.get(scope)
+        if entry is None or monotonic() >= entry[0]:
+            snapshot = _scan_state(scope)
+            entry = (monotonic() + _STATE_TTL, snapshot)
+            if scope not in _STATE_CACHE and len(_STATE_CACHE) >= 64:
+                del _STATE_CACHE[next(iter(_STATE_CACHE))]
+            _STATE_CACHE[scope] = entry
+    return deepcopy(entry[1])
+
+
 class PackageUI(UIOwnerMixin):
     """Synchronize owner actions and publish updates to the calling user."""
 
-    def __init__(self) -> None:
-        self._lock = STATE_LOCK
+    async def ui_state(self, context: UICallContext | None = None) -> OwnerState:
+        return await asyncio.to_thread(lambda: _cached_state(_scope(context)))
 
-    def ui_state(self, context: UICallContext | None = None) -> OwnerState:
-        with self._lock:
-            scope = _scope(context)
-            preferences = load_preferences(scope)
-            skins = list_skins(scope)
-            intros = list_intros(scope)
-            intro_id = preferences.intro.active_intro_id
-            intro = intros.get(intro_id) if preferences.intro.enabled and intro_id is not None else None
-            active = None
-            if preferences.skin_enabled and preferences.active_skin_id is not None:
-                active = skins.get(preferences.active_skin_id)
-            return {
-                "preferences": preferences.to_state(),
-                "skins": [pack.manifest.to_state() for pack in skins.values()],
-                "active_skin_payload": _active_state(active),
-                "custom_skins_rel_hint": CUSTOM_SKINS_HINT,
-                'intros': [pack.manifest.to_state() for pack in intros.values()],
-                'active_intro_payload': intro.manifest.to_state() if intro is not None else None,
-                'custom_intros_rel_hint': CUSTOM_INTROS_HINT,
-            }
+    def _apply_and_read(self, action: str, args: dict[str, object], context: UICallContext | None) -> OwnerState:
+        scope = _scope(context)
+        if scope.user_dir is None:
+            raise OwnerForbiddenError("Sign in to change skin preferences")
+        shared = action in ("rescan_skins", "rescan_intros") or (
+            scope.writable_skins == scope.shared_skins
+            and action == "install_custom_skin"
+        )
+        with STATE_LOCK:
+            try:
+                self._apply_action(scope, action, object_fields(args, "args"))
+            finally:
+                # A pack write may have succeeded even if a subsequent preference update failed.
+                invalidate_state_cache(None if shared else scope)
+            return _cached_state(scope)
 
-    def ui_call(
+    async def ui_call(
         self, action: str, args: dict[str, object], context: UICallContext | None = None
     ) -> OwnerState:
-        with self._lock:
-            scope = _scope(context)
-            if scope.user_dir is None:
-                raise OwnerForbiddenError("Sign in to change skin preferences")
-            self._apply_action(scope, action, object_fields(args, "args"))
-            state = self.ui_state(context)
-            user_id = context.user_id if context is not None and context.multi_user else None
-            self.ui_emit("state", state, user_id=user_id)
-            return state
+        state = await asyncio.to_thread(self._apply_and_read, action, args, context)
+        user_id = context.user_id if context is not None and context.multi_user else None
+        self.ui_emit("state", state, user_id=user_id)
+        return state
 
     def _apply_action(self, scope: StorageScope, action: str, args: dict[str, object]) -> None:
         preferences = load_preferences(scope)
@@ -138,6 +177,10 @@ class PackageUI(UIOwnerMixin):
         elif action == "delete_custom_skin":
             require_fields(args, ("skin_id",))
             skin_id = require_skin_id(args.get("skin_id"), "skin_id")
+            if scope.writable_skins == scope.shared_skins:
+                pack = find_skin(scope, skin_id)
+                if pack is not None and pack.directory.parent == scope.shared_skins:
+                    invalidate_state_cache(None)
             delete_skin(scope, skin_id)
             if preferences.active_skin_id == skin_id:
                 save_preferences(scope, replace(preferences, skin_enabled=False, active_skin_id=None))
@@ -172,6 +215,10 @@ class PackageUI(UIOwnerMixin):
         elif action == "delete_custom_intro":
             require_fields(args, ("intro_id",))
             intro_id = require_skin_id(args.get("intro_id"), "intro_id")
+            if scope.writable_intros == scope.shared_intros:
+                intro_pack = find_intro(scope, intro_id)
+                if intro_pack is not None and intro_pack.directory.parent == scope.shared_intros:
+                    invalidate_state_cache(None)
             delete_intro(scope, intro_id)
             if preferences.intro.active_intro_id == intro_id:
                 intro = replace(
@@ -182,4 +229,7 @@ class PackageUI(UIOwnerMixin):
             raise OwnerArgumentError(f"Unknown action: {action!r}")
 
     def close(self) -> None:
-        """The owner holds no open resources."""
+        invalidate_state_cache(None)
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)

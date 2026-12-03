@@ -42,7 +42,7 @@ from .storage import (
     save_preferences,
     storage_scope,
 )
-from .ui_owner import STATE_LOCK
+from .ui_owner import STATE_LOCK, invalidate_state_cache
 
 _BODY_LIMIT = MAX_INTRO_BYTES + 1024 * 1024
 _BODY_LIMIT_DETAIL = "Intro multipart request exceeds the upload limit"
@@ -252,6 +252,7 @@ def intro_import(
             pack = install_intro_zip(scope, file.filename or "", file.file)
             if chosen:
                 _activate_intro(scope, pack)
+            invalidate_state_cache(None if scope.writable_intros == scope.shared_intros else scope)
         return {"intro": pack.manifest.to_state()}
     except OwnerArgumentError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -288,6 +289,7 @@ def intro_create(
             pack = create_intro_pack(scope, spec, uploads)
             if chosen:
                 _activate_intro(scope, pack)
+            invalidate_state_cache(None if scope.writable_intros == scope.shared_intros else scope)
         return {"intro": pack.manifest.to_state()}
     except OwnerArgumentError as exc:
         raise HTTPException(400, str(exc)) from exc

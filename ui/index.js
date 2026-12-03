@@ -4,6 +4,7 @@
  * Settings preferences section, and command palette toggle shortcut.
  */
 
+import { defineAsyncComponent } from "vue"
 import { defineExtension } from "@kohakuterrarium/ui-sdk"
 
 import {
@@ -13,12 +14,15 @@ import {
 } from "./src/DockSkinPanel.js"
 import { createSkinEngine } from "./src/engine.js"
 import { createIntroPlaybackControl } from "./src/IntroStage.js"
-import { createSettingsView } from "./src/SettingsView.js"
 
 export default defineExtension((kt) => {
   const engine = createSkinEngine(kt.package)
   const panelControl = createDockPanelControl()
   const introControl = createIntroPlaybackControl()
+
+  const LazySettingsView = defineAsyncComponent(() =>
+    import("./src/SettingsView.js").then((mod) => mod.createSettingsView(engine, introControl)),
+  )
 
   kt.onDispose(() => {
     introControl.stop()
@@ -28,7 +32,7 @@ export default defineExtension((kt) => {
 
   kt.registerOverlay("stage", createDockSkinPanel(engine, panelControl, introControl), {})
   kt.registerStatusItem("quick-toggle", createStatusSkinItem(panelControl), {})
-  kt.registerSettingsSection("preferences", createSettingsView(engine, introControl), {})
+  kt.registerSettingsSection("preferences", LazySettingsView, {})
   kt.registerCommand("toggle-switcher", () => {
     panelControl.toggle()
   })
