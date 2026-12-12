@@ -15,13 +15,38 @@ import {
 import { createSkinEngine } from "./src/engine.js"
 import { createIntroPlaybackControl } from "./src/IntroStage.js"
 
+async function importUiModule(kt, relPath, relativeFallback) {
+  let url = ""
+  if (kt && typeof kt.assetUrl === "function") {
+    try {
+      url = kt.assetUrl(relPath)
+    } catch (_noToken) {
+      url = ""
+    }
+  }
+  if (!url) {
+    return relativeFallback()
+  }
+  try {
+    return await import(/* @vite-ignore */ url)
+  } catch (_first) {
+    if (typeof kt.freshAssetUrl !== "function") {
+      throw _first
+    }
+    const freshUrl = await kt.freshAssetUrl(relPath)
+    return import(/* @vite-ignore */ freshUrl)
+  }
+}
+
 export default defineExtension((kt) => {
   const engine = createSkinEngine(kt.package)
   const panelControl = createDockPanelControl()
   const introControl = createIntroPlaybackControl()
 
   const LazySettingsView = defineAsyncComponent(() =>
-    import("./src/SettingsView.js").then((mod) => mod.createSettingsView(engine, introControl)),
+    importUiModule(kt, "src/SettingsView.js", () => import("./src/SettingsView.js")).then(
+      (mod) => mod.createSettingsView(engine, introControl),
+    ),
   )
 
   kt.onDispose(() => {

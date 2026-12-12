@@ -102,6 +102,31 @@ export function createSkinEngine(pkgName) {
   let liveVideoVisibilityDoc = null
   let liveParallaxHandler = null
   let liveParallaxWin = null
+  let liveParallaxRafId = null
+  let liveParallaxRafIsTimeout = false
+  let liveParallaxRootEl = null
+  let liveParallaxPendingX = 0
+  let liveParallaxPendingY = 0
+  let liveParallaxHasPending = false
+  let liveMotionMql = null
+  let liveMotionHandler = null
+
+  function isReducedMotionPreferred(winRef) {
+    if (!winRef || typeof winRef.matchMedia !== "function") return false
+    const mql = winRef.matchMedia("(prefers-reduced-motion: reduce)")
+    return Boolean(mql && mql.matches)
+  }
+
+  function cancelParallaxFrame() {
+    if (liveParallaxRafId === null) return
+    if (liveParallaxRafIsTimeout) {
+      clearTimeout(liveParallaxRafId)
+    } else if (liveParallaxWin && typeof liveParallaxWin.cancelAnimationFrame === "function") {
+      liveParallaxWin.cancelAnimationFrame(liveParallaxRafId)
+    }
+    liveParallaxRafId = null
+    liveParallaxRafIsTimeout = false
+  }
 
   function detachVideoVisibilityListener() {
     if (liveVideoVisibilityHandler && liveVideoVisibilityDoc && typeof liveVideoVisibilityDoc.removeEventListener === "function") {
@@ -111,26 +136,131 @@ export function createSkinEngine(pkgName) {
     liveVideoVisibilityDoc = null
   }
 
+  function detachReducedMotionListener() {
+    if (liveMotionMql && liveMotionHandler) {
+      if (typeof liveMotionMql.removeEventListener === "function") {
+        liveMotionMql.removeEventListener("change", liveMotionHandler)
+      } else if (typeof liveMotionMql.removeListener === "function") {
+        liveMotionMql.removeListener(liveMotionHandler)
+      }
+    }
+    liveMotionMql = null
+    liveMotionHandler = null
+  }
+
   function detachImageParallaxListener(doc) {
+    cancelParallaxFrame()
+    liveParallaxHasPending = false
     if (liveParallaxHandler && liveParallaxWin && typeof liveParallaxWin.removeEventListener === "function") {
       liveParallaxWin.removeEventListener("pointermove", liveParallaxHandler)
     }
     liveParallaxHandler = null
     liveParallaxWin = null
-    if (doc) {
-      const bgRoot = doc.getElementById(BG_ROOT_ID)
-      if (bgRoot) {
-        bgRoot.removeAttribute("data-ks-live-image")
-        if (bgRoot.style && typeof bgRoot.style.removeProperty === "function") {
-          bgRoot.style.removeProperty("--ks-parallax-x")
-          bgRoot.style.removeProperty("--ks-parallax-y")
+    const cachedRoot = liveParallaxRootEl
+    liveParallaxRootEl = null
+    const targetRoot =
+      cachedRoot && cachedRoot.isConnected !== false
+        ? cachedRoot
+        : doc
+          ? doc.getElementById(BG_ROOT_ID)
+          : null
+    if (targetRoot) {
+      targetRoot.removeAttribute("data-ks-live-image")
+      if (targetRoot.style && typeof targetRoot.style.removeProperty === "function") {
+        targetRoot.style.removeProperty("--ks-parallax-x")
+        targetRoot.style.removeProperty("--ks-parallax-y")
+      }
+    }
+    if (liveFxController && typeof liveFxController.setParallax === "function") {
+      liveFxController.setParallax(0, 0)
+    }
+  }
+
+  function attachImageParallaxListener(doc, bgRoot, winRef) {
+    if (!doc || !bgRoot || !winRef || typeof winRef.addEventListener !== "function") return
+    if (isReducedMotionPreferred(winRef)) {
+      detachImageParallaxListener(doc)
+      return
+    }
+    liveParallaxRootEl = bgRoot
+    bgRoot.setAttribute("data-ks-live-image", "true")
+    if (liveParallaxHandler && liveParallaxWin === winRef) {
+      return
+    }
+    detachImageParallaxListener(doc)
+    liveParallaxRootEl = bgRoot
+    bgRoot.setAttribute("data-ks-live-image", "true")
+    liveParallaxWin = winRef
+
+    const flushParallaxFrame = () => {
+      liveParallaxRafId = null
+      liveParallaxRafIsTimeout = false
+      if (!liveParallaxHasPending || doc.hidden === true) return
+      liveParallaxHasPending = false
+      const vw = Math.max(1, winRef.innerWidth || 1280)
+      const vh = Math.max(1, winRef.innerHeight || 720)
+      const nx = clampNumber((liveParallaxPendingX / vw - 0.5) * 2, -1, 1, 0)
+      const ny = clampNumber((liveParallaxPendingY / vh - 0.5) * 2, -1, 1, 0)
+      if (!liveParallaxRootEl || liveParallaxRootEl.isConnected === false) {
+        liveParallaxRootEl = doc.getElementById(BG_ROOT_ID)
+      }
+      if (
+        liveParallaxRootEl &&
+        liveParallaxRootEl.style &&
+        typeof liveParallaxRootEl.style.setProperty === "function"
+      ) {
+        liveParallaxRootEl.style.setProperty("--ks-parallax-x", `${(-nx * 10).toFixed(1)}px`)
+        liveParallaxRootEl.style.setProperty("--ks-parallax-y", `${(-ny * 7).toFixed(1)}px`)
+      }
+      if (liveFxController) {
+        liveFxController.setParallax(nx, ny)
+      }
+    }
+
+    liveParallaxHandler = (ev) => {
+      if (!ev || doc.hidden === true) return
+      liveParallaxPendingX = Number(ev.clientX) || 0
+      liveParallaxPendingY = Number(ev.clientY) || 0
+      liveParallaxHasPending = true
+      if (liveParallaxRafId !== null) return
+      if (typeof winRef.requestAnimationFrame === "function") {
+        liveParallaxRafIsTimeout = false
+        liveParallaxRafId = winRef.requestAnimationFrame(flushParallaxFrame)
+      } else {
+        liveParallaxRafIsTimeout = true
+        liveParallaxRafId = setTimeout(flushParallaxFrame, 16)
+      }
+    }
+    winRef.addEventListener("pointermove", liveParallaxHandler, { passive: true })
+  }
+
+  function ensureReducedMotionListener(doc, winRef) {
+    if (!winRef || typeof winRef.matchMedia !== "function") return
+    if (liveMotionMql && liveMotionHandler) return
+    const mql = winRef.matchMedia("(prefers-reduced-motion: reduce)")
+    if (!mql) return
+    liveMotionMql = mql
+    liveMotionHandler = (ev) => {
+      const reduced = Boolean(ev && "matches" in ev ? ev.matches : mql.matches)
+      if (reduced) {
+        detachImageParallaxListener(doc)
+      } else {
+        const curRoot = doc ? doc.getElementById(BG_ROOT_ID) : null
+        if (curRoot) {
+          attachImageParallaxListener(doc, curRoot, winRef)
         }
       }
+    }
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", liveMotionHandler)
+    } else if (typeof mql.addListener === "function") {
+      mql.addListener(liveMotionHandler)
     }
   }
 
   function teardownLiveMedia(doc) {
     detachVideoVisibilityListener()
+    detachReducedMotionListener()
     detachImageParallaxListener(doc)
     if (liveFxController) {
       liveFxController.dispose()
@@ -168,6 +298,7 @@ export function createSkinEngine(pkgName) {
     const winRef = typeof window !== "undefined" ? window : null
 
     if (liveSource.kind === "video") {
+      detachReducedMotionListener()
       detachImageParallaxListener(doc)
       let videoEl =
         typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-video") : null
@@ -235,24 +366,8 @@ export function createSkinEngine(pkgName) {
         }
       }
       liveVideoUrl = ""
-      bgRoot.setAttribute("data-ks-live-image", "true")
-      if (!liveParallaxHandler && winRef && typeof winRef.addEventListener === "function") {
-        liveParallaxWin = winRef
-        liveParallaxHandler = (ev) => {
-          if (!ev || doc.hidden === true) return
-          const nx = clampNumber((ev.clientX / Math.max(1, winRef.innerWidth || 1280) - 0.5) * 2, -1, 1, 0)
-          const ny = clampNumber((ev.clientY / Math.max(1, winRef.innerHeight || 720) - 0.5) * 2, -1, 1, 0)
-          const curRoot = doc.getElementById(BG_ROOT_ID)
-          if (curRoot && curRoot.style && typeof curRoot.style.setProperty === "function") {
-            curRoot.style.setProperty("--ks-parallax-x", `${(-nx * 10).toFixed(1)}px`)
-            curRoot.style.setProperty("--ks-parallax-y", `${(-ny * 7).toFixed(1)}px`)
-          }
-          if (liveFxController) {
-            liveFxController.setParallax(nx, ny)
-          }
-        }
-        winRef.addEventListener("pointermove", liveParallaxHandler, { passive: true })
-      }
+      ensureReducedMotionListener(doc, winRef)
+      attachImageParallaxListener(doc, bgRoot, winRef)
     }
 
     if (liveSource.fxPreset === "minimal-clean") {
@@ -482,18 +597,47 @@ export function createSkinEngine(pkgName) {
   }
 }
 
+const engineActiveBindings = new WeakMap()
+
 /**
  * Subscribe a reactive owner state ref and host ref to the skin engine.
+ * Ensures only a single active owner watcher drives engine updates at a time.
  * Returns the Vue watch stop handle.
  */
 export function bindOwnerToEngine(engine, owner, hostRef, doc) {
-  return watch(
+  let bindings = engineActiveBindings.get(engine)
+  if (!bindings) {
+    bindings = new Set()
+    engineActiveBindings.set(engine, bindings)
+  }
+
+  const binding = {
+    applyCurrent() {
+      const stateVal = owner.state ? owner.state.value : null
+      if (stateVal !== null && stateVal !== undefined) {
+        engine.applyOwnerState(stateVal, hostRef ? hostRef.value : null, doc)
+      }
+    },
+  }
+  bindings.add(binding)
+
+  const stopWatch = watch(
     [owner.state, hostRef],
     ([stateVal, hostVal]) => {
+      if (bindings.values().next().value !== binding) return
       if (stateVal !== null && stateVal !== undefined) {
         engine.applyOwnerState(stateVal, hostVal, doc)
       }
     },
     { immediate: true },
   )
+
+  return () => {
+    const wasActive = bindings.values().next().value === binding
+    bindings.delete(binding)
+    stopWatch()
+    if (wasActive && bindings.size > 0) {
+      bindings.values().next().value.applyCurrent()
+    }
+  }
 }

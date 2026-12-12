@@ -4,7 +4,7 @@
  */
 
 const SKIPPED_URL_PATTERN = /^(?:data:|https?:|blob:|\/\/|\/|#|var\()/i
-const ALLOWED_CUSTOM_URL_PATTERN = /^https?:\/\//i
+const INVALID_CUSTOM_URL_CHARS = /[\s\u0000-\u001f\\]/
 const CSS_URL_PATTERN = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi
 
 export const BACKGROUND_PRESETS = Object.freeze({
@@ -398,13 +398,75 @@ export function rewriteRelativeCssUrls(cssText, apiBase, skinId) {
 }
 
 /**
- * Validate whether a user-entered custom background URL has an allowed scheme.
+ * Validate whether a custom background URL is an absolute HTTP/HTTPS URL
+ * with a non-empty hostname and no whitespace, control characters, or backslashes.
  */
 export function isAllowedCustomUrl(rawUrl) {
-  if (typeof rawUrl !== "string") return false
-  const trimmed = rawUrl.trim()
-  if (!trimmed) return false
-  return ALLOWED_CUSTOM_URL_PATTERN.test(trimmed)
+  if (typeof rawUrl !== "string" || !rawUrl) return false
+  if (INVALID_CUSTOM_URL_CHARS.test(rawUrl)) return false
+  try {
+    const parsed = new URL(rawUrl)
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname)
+  } catch (_err) {
+    return false
+  }
+}
+
+/**
+ * Create a debounced patch scheduler that merges partial slider updates across
+ * rapid edits and flushes pending fields cleanly on release or unmount.
+ */
+export function createMergedPatchScheduler(delayMs, onPreview, onCommit) {
+  let timer = null
+  let pending = {}
+
+  function schedule(partial) {
+    if (!partial || typeof partial !== "object") return
+    pending = { ...pending, ...partial }
+    if (typeof onPreview === "function") {
+      onPreview({ ...pending })
+    }
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
+    timer = setTimeout(() => {
+      timer = null
+      flush(false)
+    }, delayMs)
+  }
+
+  function flush(silent) {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (Object.keys(pending).length === 0) return null
+    const patch = pending
+    pending = {}
+    if (typeof onCommit === "function") {
+      return onCommit(patch, Boolean(silent))
+    }
+    return patch
+  }
+
+  function cancel() {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    pending = {}
+  }
+
+  function getPending() {
+    return { ...pending }
+  }
+
+  return {
+    schedule,
+    flush,
+    cancel,
+    getPending,
+  }
 }
 
 /**

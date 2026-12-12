@@ -32,6 +32,7 @@ from .models import (
 from .storage import (
     CUSTOM_INTROS_HINT,
     CUSTOM_SKINS_HINT,
+    IntroPack,
     SkinPack,
     StorageScope,
     decode_upload,
@@ -56,6 +57,7 @@ STATE_LOCK = RLock()
 # StorageScope is frozen: its directories distinguish users, anonymous access and shared-write authority.
 _STATE_CACHE: dict[StorageScope, tuple[float, OwnerState]] = {}
 _STATE_TTL = 2.0
+_CATALOG: dict[StorageScope, tuple[dict[str, SkinPack], dict[str, IntroPack]]] = {}
 
 
 def _active_state(pack: SkinPack | None) -> ActiveSkinState | None:
@@ -76,19 +78,19 @@ def _scope(context: UICallContext | None) -> StorageScope:
 
 def invalidate_state_cache(scope: StorageScope | None) -> None:
     with STATE_LOCK:
-        if scope is None:
-            _STATE_CACHE.clear()
-        else:
-            # Both permission views of the same user read the same preferences and private packs.
-            for key in tuple(_STATE_CACHE):
-                if key.user_dir == scope.user_dir and key.shared_skins == scope.shared_skins:
-                    del _STATE_CACHE[key]
+        for key in set(_CATALOG) | set(_STATE_CACHE):
+            if scope is None or (key.user_dir == scope.user_dir and key.shared_skins == scope.shared_skins):
+                _STATE_CACHE.pop(key, None)
+                _CATALOG.pop(key, None)
 
 
 def _scan_state(scope: StorageScope) -> OwnerState:
     preferences = load_preferences(scope)
-    skins = list_skins(scope)
-    intros = list_intros(scope)
+    if scope not in _CATALOG:
+        if len(_CATALOG) >= 64:
+            _CATALOG.pop(next(iter(_CATALOG)))
+        _CATALOG[scope] = list_skins(scope), list_intros(scope)
+    skins, intros = _CATALOG[scope]
     intro_id = preferences.intro.active_intro_id
     intro = intros.get(intro_id) if preferences.intro.enabled and intro_id is not None else None
     active = None
@@ -136,7 +138,12 @@ class PackageUI(UIOwnerMixin):
                 self._apply_action(scope, action, object_fields(args, "args"))
             finally:
                 # A pack write may have succeeded even if a subsequent preference update failed.
-                invalidate_state_cache(None if shared else scope)
+                if action in ('install_custom_skin', 'delete_custom_skin', 'delete_custom_intro', 'rescan_skins', 'rescan_intros'):
+                    invalidate_state_cache(None if shared else scope)
+                else:
+                    for key in tuple(_STATE_CACHE):
+                        if key.user_dir == scope.user_dir:
+                            del _STATE_CACHE[key]
             return _cached_state(scope)
 
     async def ui_call(
@@ -163,7 +170,13 @@ class PackageUI(UIOwnerMixin):
                 load_active_payload(pack)
             save_preferences(scope, replace(preferences, skin_enabled=enabled, active_skin_id=skin_id))
         elif action == "set_background":
-            save_preferences(scope, replace(preferences, background=parse_background(args, background, False)))
+            updated = parse_background(args, background, False)
+            replacing_upload = 'custom_url' in args and bool(updated.custom_url) and bool(background.uploaded_file)
+            if replacing_upload:
+                updated = replace(updated, uploaded_file='')
+            save_preferences(scope, replace(preferences, background=updated))
+            if replacing_upload:
+                remove_wallpaper(scope, background.uploaded_file)
         elif action == "rescan_skins":
             require_fields(args, ())
         elif action == "install_custom_skin":

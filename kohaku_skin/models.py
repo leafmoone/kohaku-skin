@@ -345,6 +345,8 @@ def _background_url(value: object) -> str:
         raise OwnerArgumentError("custom_url must be an absolute HTTP or HTTPS URL without whitespace")
     try:
         parts = urlsplit(url)
+        # Accessing port validates its number and range.
+        _ = parts.port
         if parts.scheme in {"http", "https"} and parts.hostname:
             return url
     except ValueError as exc:

@@ -31,6 +31,7 @@ import {
   buildIntroTemplateZipUrl,
   buildTemplateZipUrl,
   clampNumber,
+  createMergedPatchScheduler,
   detectSkinImportFormat,
   extractErrorMessage,
   isAllowedCustomUrl,
@@ -77,8 +78,32 @@ export function createSettingsView(engine, introControl) {
       const dimDraft = ref(0.24)
       const readabilityDraft = ref(0.55)
       const introVolumeDraft = ref(0.85)
-      let sliderCommitTimer = null
-      let introVolumeTimer = null
+
+      const bgSliderScheduler = createMergedPatchScheduler(
+        160,
+        (pending) => {
+          if (typeof document !== "undefined") {
+            engine.previewBackgroundVars(pending, document)
+          }
+        },
+        (patch, silent) => {
+          const callPromise = silent
+            ? owner.call("set_background", patch)
+            : runAction("set_background", patch)
+          return Promise.resolve(callPromise).catch(() => {})
+        },
+      )
+
+      const introVolumeScheduler = createMergedPatchScheduler(
+        160,
+        null,
+        (patch, silent) => {
+          const callPromise = silent
+            ? owner.call("set_intro", patch)
+            : runAction("set_intro", patch)
+          return Promise.resolve(callPromise).catch(() => {})
+        },
+      )
 
       function tr(key, params) {
         return translateSkinText(locale.value, key, params)
@@ -167,25 +192,15 @@ export function createSettingsView(engine, introControl) {
       )
 
       onUnmounted(() => {
+        bgSliderScheduler.flush(true)
+        introVolumeScheduler.flush(true)
         stopEngineWatch()
-        if (sliderCommitTimer !== null) {
-          clearTimeout(sliderCommitTimer)
-          sliderCommitTimer = null
-        }
-        if (introVolumeTimer !== null) {
-          clearTimeout(introVolumeTimer)
-          introVolumeTimer = null
-        }
       })
 
       async function runAction(actionName, payload) {
         busy.value = true
         try {
-          const updated = await owner.call(actionName, payload)
-          if (updated && typeof updated === "object" && typeof document !== "undefined") {
-            engine.applyOwnerState(updated, host.value, document)
-          }
-          return updated
+          return await owner.call(actionName, payload)
         } catch (err) {
           const message = extractErrorMessage(err, actionName)
           notify(tr("skin.toastActionFailed", { message }), "error")
@@ -346,9 +361,6 @@ export function createSettingsView(engine, introControl) {
           return
         }
         try {
-          if (uploadedFile.value) {
-            await runAction("clear_wallpaper", {})
-          }
           await runAction("set_background", { mode: "custom", custom_url: raw })
           notify(tr("skin.toastUrlApplied", {}), "success")
         } catch (_handled) {
@@ -367,16 +379,11 @@ export function createSettingsView(engine, introControl) {
       }
 
       function scheduleSliderCommit(partial) {
-        if (typeof document !== "undefined") {
-          engine.previewBackgroundVars(partial, document)
-        }
-        if (sliderCommitTimer !== null) {
-          clearTimeout(sliderCommitTimer)
-        }
-        sliderCommitTimer = setTimeout(() => {
-          sliderCommitTimer = null
-          runAction("set_background", partial).catch(() => {})
-        }, 160)
+        bgSliderScheduler.schedule(partial)
+      }
+
+      function flushSliderCommit() {
+        bgSliderScheduler.flush(false)
       }
 
       function onAlphaInput(ev) {
@@ -406,10 +413,7 @@ export function createSettingsView(engine, introControl) {
       async function applyPreset(presetKey) {
         const preset = BACKGROUND_PRESETS[presetKey]
         if (!preset) return
-        if (sliderCommitTimer !== null) {
-          clearTimeout(sliderCommitTimer)
-          sliderCommitTimer = null
-        }
+        bgSliderScheduler.cancel()
         alphaDraft.value = preset.surface_alpha
         readabilityDraft.value = preset.readability_scrim
         blurDraft.value = preset.blur
@@ -441,13 +445,11 @@ export function createSettingsView(engine, introControl) {
       function onIntroVolumeInput(ev) {
         const val = clampNumber(ev.target.value, 0, 1, 0.85)
         introVolumeDraft.value = val
-        if (introVolumeTimer !== null) {
-          clearTimeout(introVolumeTimer)
-        }
-        introVolumeTimer = setTimeout(() => {
-          introVolumeTimer = null
-          runAction("set_intro", { volume: val }).catch(() => {})
-        }, 160)
+        introVolumeScheduler.schedule({ volume: val })
+      }
+
+      function flushIntroVolumeCommit() {
+        introVolumeScheduler.flush(false)
       }
 
       function previewIntroPack(pack) {
@@ -621,9 +623,11 @@ export function createSettingsView(engine, introControl) {
         onBlurInput,
         onDimInput,
         onReadabilityInput,
+        flushSliderCommit,
         applyPreset,
         updateIntroPref,
         onIntroVolumeInput,
+        flushIntroVolumeCommit,
         previewIntroPack,
         rescanIntros,
         triggerIntroZipImport,
@@ -957,6 +961,8 @@ export function createSettingsView(engine, introControl) {
                   :value="readabilityDraft"
                   data-test="ks-slider-readability"
                   @input="onReadabilityInput"
+                  @pointerup="flushSliderCommit"
+                  @change="flushSliderCommit"
                 />
                 <span class="ks-settings-slider-val">{{ Math.round(readabilityDraft * 100) }}%</span>
               </div>
@@ -976,6 +982,8 @@ export function createSettingsView(engine, introControl) {
                   :value="alphaDraft"
                   data-test="ks-slider-alpha"
                   @input="onAlphaInput"
+                  @pointerup="flushSliderCommit"
+                  @change="flushSliderCommit"
                 />
                 <span class="ks-settings-slider-val">{{ Math.round(alphaDraft * 100) }}%</span>
               </div>
@@ -995,6 +1003,8 @@ export function createSettingsView(engine, introControl) {
                   :value="blurDraft"
                   data-test="ks-slider-blur"
                   @input="onBlurInput"
+                  @pointerup="flushSliderCommit"
+                  @change="flushSliderCommit"
                 />
                 <span class="ks-settings-slider-val">{{ blurDraft }}px</span>
               </div>
@@ -1014,6 +1024,8 @@ export function createSettingsView(engine, introControl) {
                   :value="dimDraft"
                   data-test="ks-slider-dim"
                   @input="onDimInput"
+                  @pointerup="flushSliderCommit"
+                  @change="flushSliderCommit"
                 />
                 <span class="ks-settings-slider-val">{{ Math.round(dimDraft * 100) }}%</span>
               </div>
@@ -1164,6 +1176,8 @@ export function createSettingsView(engine, introControl) {
                   :value="introVolumeDraft"
                   data-testid="ks-intro-slider-volume"
                   @input="onIntroVolumeInput"
+                  @pointerup="flushIntroVolumeCommit"
+                  @change="flushIntroVolumeCommit"
                 />
                 <span class="ks-settings-slider-val">{{ Math.round(introVolumeDraft * 100) }}%</span>
               </div>

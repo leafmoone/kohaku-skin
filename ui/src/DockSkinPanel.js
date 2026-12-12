@@ -20,6 +20,7 @@ import { createIntroPlaybackControl, createIntroStageComponent } from "./IntroSt
 import {
   BACKGROUND_PRESETS,
   clampNumber,
+  createMergedPatchScheduler,
   detectSkinImportFormat,
   extractErrorMessage,
   normalizeIntroPrefs,
@@ -949,7 +950,6 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       const popoverStyle = ref(computePopoverStyle(docRef, winRef, null))
 
       let activeAnchorEl = null
-      let sliderCommitTimer = null
       let mutationObserver = null
       let observingBody = false
       let observedAncestorNodes = []
@@ -958,6 +958,21 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       const observedComposerEls = new Set()
       let pendingRafId = null
       let listenersBound = false
+
+      const bgSliderScheduler = createMergedPatchScheduler(
+        160,
+        (pending) => {
+          if (docRef) {
+            engine.previewBackgroundVars(pending, docRef)
+          }
+        },
+        (patch, silent) => {
+          const callPromise = silent
+            ? owner.call("set_background", patch)
+            : runAction("set_background", patch)
+          return Promise.resolve(callPromise).catch(() => {})
+        },
+      )
 
       function tr(key, params) {
         return translateSkinText(locale.value, key, params)
@@ -1205,6 +1220,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       }
 
       function teardownDomIntegration() {
+        bgSliderScheduler.flush(true)
         if (pendingRafId !== null && winRef && typeof winRef.cancelAnimationFrame === "function") {
           winRef.cancelAnimationFrame(pendingRafId)
           pendingRafId = null
@@ -1233,10 +1249,6 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
             docRef.removeEventListener("pointerdown", onDocumentPointerDown, true)
           }
           listenersBound = false
-        }
-        if (sliderCommitTimer !== null) {
-          clearTimeout(sliderCommitTimer)
-          sliderCommitTimer = null
         }
         removeInjectedDockButtons(docRef)
       }
@@ -1328,11 +1340,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       async function runAction(actionName, payload) {
         busy.value = true
         try {
-          const updated = await owner.call(actionName, payload)
-          if (updated && typeof updated === "object" && docRef) {
-            engine.applyOwnerState(updated, host.value, docRef)
-          }
-          return updated
+          return await owner.call(actionName, payload)
         } catch (err) {
           const message = extractErrorMessage(err, actionName)
           notify(tr("skin.toastActionFailed", { message }), "error")
@@ -1442,16 +1450,11 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       }
 
       function scheduleSliderCommit(partial) {
-        if (docRef) {
-          engine.previewBackgroundVars(partial, docRef)
-        }
-        if (sliderCommitTimer !== null) {
-          clearTimeout(sliderCommitTimer)
-        }
-        sliderCommitTimer = setTimeout(() => {
-          sliderCommitTimer = null
-          runAction("set_background", partial).catch(() => {})
-        }, 160)
+        bgSliderScheduler.schedule(partial)
+      }
+
+      function flushSliderCommit() {
+        bgSliderScheduler.flush(false)
       }
 
       function onAlphaInput(ev) {
@@ -1475,10 +1478,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       async function applyPreset(presetKey) {
         const preset = BACKGROUND_PRESETS[presetKey]
         if (!preset) return
-        if (sliderCommitTimer !== null) {
-          clearTimeout(sliderCommitTimer)
-          sliderCommitTimer = null
-        }
+        bgSliderScheduler.cancel()
         alphaDraft.value = preset.surface_alpha
         readabilityDraft.value = preset.readability_scrim
         blurDraft.value = preset.blur
@@ -1563,6 +1563,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         onAlphaInput,
         onReadabilityInput,
         onBlurInput,
+        flushSliderCommit,
         applyPreset,
         disableIntro,
         selectIntroPack,
@@ -1780,6 +1781,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
                     :value="readabilityDraft"
                     data-test="ks-dock-slider-readability"
                     @input="onReadabilityInput"
+                    @pointerup="flushSliderCommit"
+                    @change="flushSliderCommit"
                   />
                   <span class="ks-dock-slider-num">{{ Math.round(readabilityDraft * 100) }}%</span>
                 </div>
@@ -1795,6 +1798,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
                     :value="alphaDraft"
                     data-test="ks-dock-slider-alpha"
                     @input="onAlphaInput"
+                    @pointerup="flushSliderCommit"
+                    @change="flushSliderCommit"
                   />
                   <span class="ks-dock-slider-num">{{ Math.round(alphaDraft * 100) }}%</span>
                 </div>
@@ -1810,6 +1815,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
                     :value="blurDraft"
                     data-test="ks-dock-slider-blur"
                     @input="onBlurInput"
+                    @pointerup="flushSliderCommit"
+                    @change="flushSliderCommit"
                   />
                   <span class="ks-dock-slider-num">{{ blurDraft }}px</span>
                 </div>
