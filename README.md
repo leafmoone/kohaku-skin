@@ -9,7 +9,7 @@ An open, extensible **UI Skin & Background Engine** extension for [KohakuTerrari
 - **Clean Load & Unload**: Switch to **Default (No Skin Loaded)** at any time to restore 100% stock KohakuTerrarium with zero CSS or DOM residue.
 - **Independent Background Layer**: Load a custom wallpaper (local file upload or image URL) or follow the active skin's default background, with live controls for **Surface Opacity**, **Glass Blur**, **Background Dimming**, and **Image Fit** (`cover` / `contain`). Works even when no UI skin is active.
 - **Dual Control Surfaces**:
-  - **Settings → Skin & Appearance**: Browse skins, import `.zip`/`.css` packs, download the starter template, rescan, upload wallpapers, and fine-tune glass sliders.
+  - **Settings → Skin & Appearance**: Browse skins, import `.zip`/`.css` packs, export installed custom skins as `.zip` (`GET /skins/{skin_id}/export.zip`, pack files only), download the starter template, rescan, upload wallpapers, and fine-tune glass sliders.
   - **Session Floating Dock (`浮动面板`) & `Ctrl+Alt+S`**: Adds a standalone icon button directly inside KohakuTerrarium's built-in session dock to open a clean pure-text skin & background popover anchored right above the dock (or toggle it anywhere with `Ctrl+Alt+S`).
 - **Two Reference Skins Bundled**:
   - `sakura-washi` (`和纸绯樱 · Sakura Washi`) — Warm Japanese handmade washi paper with vermilion-sakura crimson, gold-leaf Asanoha geometry, and petal-glow editorial bubbles.

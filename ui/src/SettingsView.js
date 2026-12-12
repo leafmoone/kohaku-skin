@@ -17,6 +17,7 @@ import {
 } from "@kohakuterrarium/ui-sdk"
 
 import { bindOwnerToEngine } from "./engine.js"
+import { createPackActions, downloadZip } from "./packActions.js"
 import {
   resolveSkinDescription,
   resolveSkinName,
@@ -26,17 +27,14 @@ import {
 import { IntroWorkshopModal } from "./IntroWorkshopModal.js"
 import {
   BACKGROUND_PRESETS,
-  buildApiBase,
   buildIntroExportZipUrl,
   buildIntroTemplateZipUrl,
   buildTemplateZipUrl,
   clampNumber,
   createMergedPatchScheduler,
-  detectSkinImportFormat,
   extractErrorMessage,
   isAllowedCustomUrl,
   normalizeIntroPrefs,
-  readFileAsBase64,
 } from "./utils.js"
 
 /**
@@ -67,8 +65,15 @@ export function createSettingsView(engine, introControl) {
       )
 
       const busy = ref(false)
-      const skinFileInput = ref(null)
-      const bgFileInput = ref(null)
+      const {
+        runAction,
+        skinFileInput,
+        bgFileInput,
+        triggerSkinImport,
+        triggerBgUpload,
+        onSkinFileChange,
+        onBgFileChange,
+      } = createPackActions(owner, busy, tr)
       const introZipInput = ref(null)
       const workshopOpen = ref(false)
       const customUrlDraft = ref("")
@@ -197,19 +202,6 @@ export function createSettingsView(engine, introControl) {
         stopEngineWatch()
       })
 
-      async function runAction(actionName, payload) {
-        busy.value = true
-        try {
-          return await owner.call(actionName, payload)
-        } catch (err) {
-          const message = extractErrorMessage(err, actionName)
-          notify(tr("skin.toastActionFailed", { message }), "error")
-          throw err
-        } finally {
-          busy.value = false
-        }
-      }
-
       async function selectDefaultSkin() {
         try {
           await runAction("set_skin", { skin_enabled: false, active_skin_id: null })
@@ -236,55 +228,24 @@ export function createSettingsView(engine, introControl) {
         }
       }
 
-      function triggerSkinImport() {
-        if (skinFileInput.value) {
-          skinFileInput.value.value = ""
-          skinFileInput.value.click()
-        }
-      }
-
-      async function onSkinFileChange(ev) {
-        const input = ev.target
-        const file = input && input.files && input.files[0] ? input.files[0] : null
-        if (!file) return
-        const format = detectSkinImportFormat(file.name)
-        if (!format) {
-          notify(tr("skin.toastUnsupportedSkinFile", {}), "warning")
-          return
-        }
+      async function downloadArchive(path, filename) {
+        busy.value = true
         try {
-          const encoded = await readFileAsBase64(file)
-          const updated = await runAction("install_custom_skin", {
-            format,
-            filename: encoded.filename,
-            content_base64: encoded.base64,
-            activate: true,
-          })
-          const activeName =
-            (updated && updated.active_skin_payload && updated.active_skin_payload.name) ||
-            encoded.filename
-          notify(tr("skin.toastImported", { name: activeName }), "success")
+          await downloadZip(kt.api, path, filename)
         } catch (err) {
-          if (!err || !err.code) {
-            notify(
-              tr("skin.toastActionFailed", { message: extractErrorMessage(err, file.name) }),
-              "error",
-            )
-          }
+          notify(tr("skin.toastActionFailed", { message: extractErrorMessage(err, filename) }), "error")
+        } finally {
+          busy.value = false
         }
       }
 
       function downloadStarterTemplate() {
-        const apiBase = buildApiBase(host.value, kt.package)
-        const url = buildTemplateZipUrl(apiBase)
-        if (typeof document === "undefined") return
-        const link = document.createElement("a")
-        link.href = url
-        link.download = "kohaku-skin-template.zip"
-        link.rel = "noopener"
-        document.body.appendChild(link)
-        link.click()
-        document.body.removeChild(link)
+        return downloadArchive(buildTemplateZipUrl(""), "kohaku-skin-template.zip")
+      }
+
+      function exportCustomSkin(skin) {
+        if (skin.source !== "custom") return
+        return downloadArchive(`/skins/${encodeURIComponent(skin.id)}/export.zip`, `${skin.id}.zip`)
       }
 
       async function deleteCustomSkin(skin) {
@@ -316,34 +277,6 @@ export function createSettingsView(engine, introControl) {
           await runAction("set_background", { fit })
         } catch (_handled) {
           // Error already surfaced via notify in runAction.
-        }
-      }
-
-      function triggerBgUpload() {
-        if (bgFileInput.value) {
-          bgFileInput.value.value = ""
-          bgFileInput.value.click()
-        }
-      }
-
-      async function onBgFileChange(ev) {
-        const input = ev.target
-        const file = input && input.files && input.files[0] ? input.files[0] : null
-        if (!file) return
-        try {
-          const encoded = await readFileAsBase64(file)
-          await runAction("upload_wallpaper", {
-            filename: encoded.filename,
-            content_base64: encoded.base64,
-          })
-          notify(tr("skin.toastWallpaperUploaded", {}), "success")
-        } catch (err) {
-          if (!err || !err.code) {
-            notify(
-              tr("skin.toastActionFailed", { message: extractErrorMessage(err, file.name) }),
-              "error",
-            )
-          }
         }
       }
 
@@ -494,23 +427,8 @@ export function createSettingsView(engine, introControl) {
           const formData = new FormData()
           formData.append("file", file)
           formData.append("activate", "true")
-          let data = null
-          if (kt && kt.api && typeof kt.api.post === "function") {
-            const resp = await kt.api.post("/intros/import-zip", formData)
-            data = resp && resp.data ? resp.data : null
-          } else {
-            const apiBase = buildApiBase(host.value, kt.package)
-            const resp = await fetch(`${apiBase}/intros/import-zip`, {
-              method: "POST",
-              body: formData,
-              credentials: "same-origin",
-            })
-            if (!resp.ok) {
-              throw new Error((await resp.text()) || `HTTP ${resp.status}`)
-            }
-            data = await resp.json()
-          }
-          await runAction("rescan_intros", {})
+          const { data } = await kt.api.post("/intros/import-zip", formData)
+          await owner.call("rescan_intros", {})
           const importedName = (data && data.intro && data.intro.name) || file.name
           notify(tr("skin.introToastImported", { name: importedName }), "success")
         } catch (err) {
@@ -524,29 +442,12 @@ export function createSettingsView(engine, introControl) {
       }
 
       function exportIntroPack(introId) {
-        const apiBase = buildApiBase(host.value, kt.package)
-        const url = buildIntroExportZipUrl(apiBase, introId)
-        if (!url || typeof document === "undefined") return
-        const link = document.createElement("a")
-        link.href = url
-        link.download = `${introId}.zip`
-        link.rel = "noopener"
-        document.body.appendChild(link)
-        link.click()
-        document.body.removeChild(link)
+        const path = buildIntroExportZipUrl("", introId)
+        if (path) return downloadArchive(path, `${introId}.zip`)
       }
 
       function downloadIntroTemplate() {
-        const apiBase = buildApiBase(host.value, kt.package)
-        const url = buildIntroTemplateZipUrl(apiBase)
-        if (typeof document === "undefined") return
-        const link = document.createElement("a")
-        link.href = url
-        link.download = "kohaku-intro-template.zip"
-        link.rel = "noopener"
-        document.body.appendChild(link)
-        link.click()
-        document.body.removeChild(link)
+        return downloadArchive(buildIntroTemplateZipUrl(""), "kohaku-intro-template.zip")
       }
 
       async function deleteCustomIntro(pack) {
@@ -612,6 +513,7 @@ export function createSettingsView(engine, introControl) {
         triggerSkinImport,
         onSkinFileChange,
         downloadStarterTemplate,
+        exportCustomSkin,
         deleteCustomSkin,
         setBackgroundMode,
         setBackgroundFit,
@@ -781,6 +683,17 @@ export function createSettingsView(engine, introControl) {
                     @click="selectSkin(skin.id)"
                   >
                     {{ skinEnabled && activeSkinId === skin.id ? tr("skin.btnActive", {}) : tr("skin.btnActivate", {}) }}
+                  </ActionButton>
+
+                  <ActionButton
+                    v-if="skin.source === 'custom'"
+                    variant="secondary"
+                    size="sm"
+                    :disabled="busy"
+                    :data-test="'ks-export-' + skin.id"
+                    @click="exportCustomSkin(skin)"
+                  >
+                    {{ tr("skin.btnExportZip", {}) }}
                   </ActionButton>
 
                   <ActionButton

@@ -11,6 +11,8 @@ import shutil
 import stat
 import struct
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -52,6 +54,12 @@ IMAGE_TYPES = {
     ".webp": "image/webp",
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
+}
+FONT_TYPES = {
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
 }
 MAX_INTRO_BYTES = 120 * 1024 * 1024
 CUSTOM_INTROS_HINT = "kohaku-skin/intros"
@@ -321,7 +329,10 @@ def _zip_skin(content: bytes) -> dict[str, bytes]:
         raise OwnerArgumentError("Could not read skin ZIP; provide a valid, unencrypted ZIP archive") from exc
 
 
-def install_skin(scope: StorageScope, upload_format: Literal["zip", "css"], upload_name: str, content: bytes) -> SkinPack:
+@contextmanager
+def stage_skin(
+    scope: StorageScope, upload_format: Literal["zip", "css"], upload_name: str, content: bytes
+) -> Iterator[SkinPack]:
     destination = scope.writable_skins
     if destination is None:
         raise OwnerForbiddenError("Sign in to install skins")
@@ -333,16 +344,13 @@ def install_skin(scope: StorageScope, upload_format: Literal["zip", "css"], uplo
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise OwnerArgumentError("skin.json must contain valid UTF-8 JSON") from exc
     manifest = parse_manifest(raw_manifest, "custom")
-    skin_id = filename(manifest.id, "id")
+    filename(manifest.id, "id")
     css = files.get(manifest.entry_css)
     if css is None:
         raise OwnerArgumentError(f"entry_css file {manifest.entry_css!r} is missing")
     _decode_css(css)
     if manifest.default_background and manifest.default_background not in files:
         raise OwnerArgumentError(f"default_background file {manifest.default_background!r} is missing")
-    target = destination / skin_id
-    if find_skin(scope, skin_id) is not None or target.exists() or target.is_symlink():
-        raise OwnerArgumentError(f"A skin named {skin_id!r} already exists")
     destination.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination, prefix=".ks-") as temp:
         staging = Path(temp) / "skin"
@@ -350,8 +358,19 @@ def install_skin(scope: StorageScope, upload_format: Literal["zip", "css"], uplo
             item = staging / path
             item.parent.mkdir(parents=True, exist_ok=True)
             item.write_bytes(data)
-        staging.rename(target)
-    return SkinPack(target, manifest)
+        yield SkinPack(staging, manifest)
+
+
+def commit_skin(scope: StorageScope, staged: SkinPack) -> SkinPack:
+    destination = scope.writable_skins
+    if destination is None:
+        raise OwnerForbiddenError("Sign in to install skins")
+    skin_id = staged.manifest.id
+    target = destination / skin_id
+    if target.exists() or target.is_symlink() or find_skin(scope, skin_id) is not None:
+        raise OwnerArgumentError(f"A skin named {skin_id!r} already exists")
+    staged.directory.rename(target)
+    return SkinPack(target, staged.manifest)
 
 
 def delete_skin(scope: StorageScope, skin_id: str) -> None:
@@ -533,15 +552,43 @@ def _safe_intro_root(scope: StorageScope, root: Path) -> bool:
         return False
 
 
-def _intro_file(directory: Path, name: str) -> Path:
+def _pack_file(directory: Path, name: str) -> Path:
     current = directory
-    for part in relative_path(name, "intro resource").split("/"):
+    for part in relative_path(name, "pack resource").split("/"):
         current /= part
         if not _plain(current):
-            raise OwnerArgumentError(f"Intro resource {name!r} is missing or linked")
+            raise OwnerArgumentError(f"Pack resource {name!r} is missing or linked")
     if not current.is_file():
-        raise OwnerArgumentError(f"Intro resource {name!r} must be a file")
+        raise OwnerArgumentError(f"Pack resource {name!r} must be a file")
     return current
+
+
+def export_skin_zip(pack: SkinPack) -> bytes:
+    """Export the reusable pack, not the owner's preferences or wallpaper directory."""
+    directory, manifest = pack.directory, pack.manifest
+    names = {"skin.json", manifest.entry_css}
+    if manifest.default_background:
+        names.add(manifest.default_background)
+    # The asset route accepts pack-relative URLs as well as the conventional assets/ tree.
+    extensions = {".css", *IMAGE_TYPES, *FONT_TYPES, *AUDIO_TYPES, *VIDEO_TYPES}
+    for asset in directory.rglob("*"):
+        name = asset.relative_to(directory).as_posix()
+        if (name.startswith("assets/") or asset.suffix.lower() in extensions) and asset.is_file():
+            names.add(name)
+            if len(names) > MAX_FILES:
+                raise OwnerArgumentError("Skin ZIP may contain at most 64 files")
+    stream = io.BytesIO()
+    remaining = MAX_BYTES
+    with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+        for name in sorted(names):
+            path = _pack_file(directory, name)
+            remaining -= path.stat().st_size
+            if remaining < 0:
+                raise OwnerArgumentError("Unpacked skin ZIP exceeds the 15 MB limit")
+            archive.write(path, name)
+    if stream.tell() > MAX_BYTES:
+        raise OwnerArgumentError("Exported ZIP exceeds the 15 MB import limit")
+    return stream.getvalue()
 
 
 def _intro_refs(manifest: IntroManifest) -> dict[str, dict[str, str]]:
@@ -587,21 +634,22 @@ def _checked_intro_svg(resource: Path, identity: tuple[int, ...]) -> bool:
     return _valid_intro_svg(resource.read_bytes())
 
 
-def _read_intro_pack(directory: Path, source: SkinSource) -> IntroPack:
-    path = _intro_file(directory, "intro.json")
+def _read_intro_pack(directory: Path, source: SkinSource, *, checked_archive: bool) -> IntroPack:
+    path = _pack_file(directory, "intro.json")
     size = path.stat().st_size
     if size > MAX_BYTES:
         raise OwnerArgumentError("intro.json exceeds the 15 MB manifest limit")
     manifest = parse_intro_manifest(_read_json(path), source)
     refs = _intro_refs(manifest)
-    if len(refs) >= MAX_FILES:
+    if not checked_archive and len(refs) >= MAX_FILES:
         raise OwnerArgumentError("Intro manifest and its resources may contain at most 64 files")
     for name, types in refs.items():
-        resource = _intro_file(directory, name)
+        resource = _pack_file(directory, name)
         info = resource.stat()
-        size += info.st_size
-        if size > MAX_INTRO_BYTES:
-            raise OwnerArgumentError("Intro resources exceed the 120 MB limit")
+        if not checked_archive:
+            size += info.st_size
+            if size > MAX_INTRO_BYTES:
+                raise OwnerArgumentError("Intro resources exceed the 120 MB limit")
         suffix = resource.suffix.lower()
         if suffix == ".svg":
             identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -625,7 +673,7 @@ def _discover_intro(root: Path, intro_id: str, source: SkinSource) -> IntroPack 
     try:
         if not _plain(directory) or not directory.is_dir():
             return None
-        pack = _read_intro_pack(directory, source)
+        pack = _read_intro_pack(directory, source, checked_archive=False)
         if pack.manifest.id != intro_id:
             raise OwnerArgumentError("Intro manifest id must match its folder name")
         return pack
@@ -664,7 +712,7 @@ def intro_asset(pack: IntroPack, name: str) -> Path | None:
     refs = _intro_refs(pack.manifest)
     if safe not in refs:
         safe = f"assets/{safe}"
-    return _intro_file(pack.directory, safe) if safe in refs else None
+    return _pack_file(pack.directory, safe) if safe in refs else None
 
 
 def _intro_destination(scope: StorageScope) -> Path:
@@ -680,13 +728,13 @@ def _intro_exists(scope: StorageScope, destination: Path, key: str) -> bool:
     return target.exists() or target.is_symlink() or find_intro(scope, key) is not None
 
 
-def _commit_intro(scope: StorageScope, destination: Path, staging: Path) -> IntroPack:
-    pack = _read_intro_pack(staging, "custom")
+def commit_intro(scope: StorageScope, pack: IntroPack) -> IntroPack:
+    destination = _intro_destination(scope)
     key = pack.manifest.id
     if _intro_exists(scope, destination, key):
         raise OwnerArgumentError(f"An intro named {key!r} already exists")
     target = destination / key
-    staging.rename(target)
+    pack.directory.rename(target)
     return IntroPack(target, pack.manifest)
 
 
@@ -755,11 +803,13 @@ def _extract_intro(content: IO[bytes] | SpooledTemporaryFile[bytes], stage: Path
             entries = archive.infolist()
             files = {}
             paths: dict[str, bool] = {}
-            if len(entries) > MAX_FILES * 4 or sum(not entry.is_dir() for entry in entries) > MAX_FILES:
-                raise OwnerArgumentError("Intro ZIP may contain at most 64 files")
-            if sum(entry.file_size for entry in entries) > MAX_INTRO_BYTES:
-                raise OwnerArgumentError("Unpacked intro ZIP exceeds the 120 MB limit")
+            total_size = 0
+            if len(entries) > MAX_FILES * 4:
+                raise OwnerArgumentError("Intro ZIP central directory exceeds the pack limits")
             for entry in entries:
+                total_size += entry.file_size
+                if total_size > MAX_INTRO_BYTES:
+                    raise OwnerArgumentError("Unpacked intro ZIP exceeds the 120 MB limit")
                 directory = entry.is_dir()
                 name = relative_path(
                     entry.orig_filename.removesuffix("/") if directory else entry.orig_filename, "ZIP entry"
@@ -778,6 +828,8 @@ def _extract_intro(content: IO[bytes] | SpooledTemporaryFile[bytes], stage: Path
                 paths[key] = directory
                 if not directory:
                     files[name] = entry
+                    if len(files) > MAX_FILES:
+                        raise OwnerArgumentError("Intro ZIP may contain at most 64 files")
             for key in paths:
                 parent = key.rpartition("/")[0]
                 while parent:
@@ -809,19 +861,21 @@ def _extract_intro(content: IO[bytes] | SpooledTemporaryFile[bytes], stage: Path
         raise OwnerArgumentError("Could not extract a valid, unencrypted intro ZIP") from exc
 
 
-def install_intro_zip(
+@contextmanager
+def stage_intro_zip(
     scope: StorageScope, upload_name: str, content: IO[bytes] | SpooledTemporaryFile[bytes]
-) -> IntroPack:
+) -> Iterator[IntroPack]:
     if Path(upload_name).suffix.lower() != ".zip":
         raise OwnerArgumentError("Intro upload must end in .zip")
     destination = _intro_destination(scope)
     with TemporaryDirectory(dir=destination, prefix=".ks-") as temp:
         stage = Path(temp) / "intro"
         _extract_intro(content, stage)
-        return _commit_intro(scope, destination, stage)
+        yield _read_intro_pack(stage, "custom", checked_archive=True)
 
 
-def create_intro_pack(scope: StorageScope, spec: object, uploads: dict[str, IntroUpload]) -> IntroPack:
+@contextmanager
+def stage_intro_pack(scope: StorageScope, spec: object, uploads: dict[str, IntroUpload]) -> Iterator[IntroPack]:
     destination = _intro_destination(scope)
     data = dict(object_fields(spec, "spec_json"))
     mode = data.get("mode")
@@ -862,7 +916,7 @@ def create_intro_pack(scope: StorageScope, spec: object, uploads: dict[str, Intr
         (stage / "intro.json").write_text(
             json.dumps(manifest.to_state(), ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        return _commit_intro(scope, destination, stage)
+        yield _read_intro_pack(stage, "custom", checked_archive=False)
 
 
 def delete_intro(scope: StorageScope, intro_id: str) -> None:
@@ -883,7 +937,7 @@ def _write_intro_zip(pack: IntroPack, output: _ZipOutput, template: bool) -> Non
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("intro.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for name in _intro_refs(pack.manifest):
-            archive.write(_intro_file(pack.directory, name), name)
+            archive.write(_pack_file(pack.directory, name), name)
     if output.tell() > MAX_INTRO_BYTES:
         raise OwnerArgumentError("Exported ZIP exceeds the 120 MB import limit")
     output.seek(0)
@@ -895,5 +949,5 @@ def export_intro_zip(pack: IntroPack, output: _ZipOutput) -> None:
 
 def build_intro_template_zip() -> bytes:
     output = io.BytesIO()
-    _write_intro_zip(_read_intro_pack(BUILTIN_INTROS_DIR / "kohaku-starlight", "builtin"), output, True)
+    _write_intro_zip(_read_intro_pack(BUILTIN_INTROS_DIR / "kohaku-starlight", "builtin", checked_archive=False), output, True)
     return output.getvalue()

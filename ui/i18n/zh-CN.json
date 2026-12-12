@@ -13,6 +13,7 @@
   "skin.btnActivate": "启用",
   "skin.btnActive": "已启用",
   "skin.btnDelete": "删除",
+  "skin.btnExportZip": "导出 .zip",
   "skin.btnRescan": "重新扫描皮肤",
   "skin.btnImport": "导入皮肤 (.zip / .css)",
   "skin.btnTemplate": "下载皮肤模板 (.zip)",

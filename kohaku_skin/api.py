@@ -21,6 +21,7 @@ from starlette.types import Message
 from .models import IntroManifestState, require_choice
 from .models import filename as validate_filename
 from .storage import (
+    FONT_TYPES,
     IMAGE_TYPES,
     INTRO_MEDIA_TYPES,
     MAX_INTRO_BYTES,
@@ -30,16 +31,17 @@ from .storage import (
     StorageScope,
     build_intro_template_zip,
     build_starter_template_zip,
-    create_intro_pack,
-    delete_intro,
+    commit_intro,
     export_intro_zip,
+    export_skin_zip,
     find_intro,
     find_skin,
-    install_intro_zip,
     intro_asset,
     load_preferences,
     resolve_file,
     save_preferences,
+    stage_intro_pack,
+    stage_intro_zip,
     storage_scope,
 )
 from .ui_owner import STATE_LOCK, invalidate_state_cache
@@ -82,13 +84,6 @@ class _IntroUploadRoute(APIRoute):
 
 router = APIRouter(route_class=_IntroUploadRoute)
 
-_FONT_TYPES = {
-    ".woff": "font/woff",
-    ".woff2": "font/woff2",
-    ".ttf": "font/ttf",
-    ".otf": "font/otf",
-}
-
 
 class _User(Protocol):
     @property
@@ -105,7 +100,7 @@ def _read_scope(request: Request, user: _User | None) -> StorageScope:
 
 def _asset_response(path: Path) -> FileResponse:
     suffix = path.suffix.lower()
-    media_type = IMAGE_TYPES.get(suffix) or _FONT_TYPES.get(suffix) or mimetypes.guess_type(path.name)[0]
+    media_type = IMAGE_TYPES.get(suffix) or FONT_TYPES.get(suffix) or mimetypes.guess_type(path.name)[0]
     headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-cache"}
     if media_type == "image/svg+xml":
         headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
@@ -205,6 +200,20 @@ def _response_chunks(stream: ByteReader) -> Iterator[bytes]:
         yield chunk
 
 
+@router.get("/skins/{skin_id}/export.zip")
+def skin_export(skin_id: str, request: Request, user: _AuthUser) -> Response:
+    try:
+        pack = find_skin(_read_scope(request, user), skin_id)
+        if pack is None or pack.manifest.source != "custom":
+            raise HTTPException(404, "Custom skin not found")
+        content = export_skin_zip(pack)
+    except OwnerArgumentError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Custom skin not found") from exc
+    return Response(content, media_type="application/zip", headers=_zip_headers(f"{pack.manifest.id}.zip"))
+
+
 @router.get("/intros/{intro_id}/export.zip")
 def intro_export(intro_id: str, request: Request, user: _AuthUser) -> StreamingResponse:
     # Response streaming owns the export stream after a successful build.
@@ -231,14 +240,20 @@ def _activation(raw: str) -> bool:
     return require_choice(raw, ("true", "false"), "activate") == "true"
 
 
-def _activate_intro(scope: StorageScope, pack: IntroPack) -> None:
-    try:
-        preferences = load_preferences(scope)
-        intro = replace(preferences.intro, enabled=True, active_intro_id=pack.manifest.id)
-        save_preferences(scope, replace(preferences, intro=intro))
-    except (OwnerArgumentError, OwnerForbiddenError, OSError):
-        delete_intro(scope, pack.manifest.id)
-        raise
+def _publish_intro(scope: StorageScope, staged: IntroPack, activate: bool) -> dict[str, IntroManifestState]:
+    with STATE_LOCK:
+        pack = commit_intro(scope, staged)
+        if activate:
+            try:
+                preferences = load_preferences(scope)
+                intro = replace(preferences.intro, enabled=True, active_intro_id=pack.manifest.id)
+                save_preferences(scope, replace(preferences, intro=intro))
+            except (OwnerArgumentError, OwnerForbiddenError, OSError):
+                # Withdraw atomically; the staging context removes files after the lock is released.
+                pack.directory.rename(staged.directory)
+                raise
+        invalidate_state_cache(None if scope.writable_intros == scope.shared_intros else scope)
+    return {"intro": pack.manifest.to_state()}
 
 
 @router.post("/intros/import-zip")
@@ -248,12 +263,8 @@ def intro_import(
     try:
         scope = _write_scope(request, user)
         chosen = _activation(activate)
-        with STATE_LOCK:
-            pack = install_intro_zip(scope, file.filename or "", file.file)
-            if chosen:
-                _activate_intro(scope, pack)
-            invalidate_state_cache(None if scope.writable_intros == scope.shared_intros else scope)
-        return {"intro": pack.manifest.to_state()}
+        with stage_intro_zip(scope, file.filename or "", file.file) as staged:
+            return _publish_intro(scope, staged, chosen)
     except OwnerArgumentError as exc:
         raise HTTPException(400, str(exc)) from exc
     except OwnerForbiddenError as exc:
@@ -285,12 +296,8 @@ def intro_create(
             "loop_video": loop_video_file,
         }
         uploads = {key: IntroUpload(f.filename or "", f.file) for key, f in files.items() if f is not None}
-        with STATE_LOCK:
-            pack = create_intro_pack(scope, spec, uploads)
-            if chosen:
-                _activate_intro(scope, pack)
-            invalidate_state_cache(None if scope.writable_intros == scope.shared_intros else scope)
-        return {"intro": pack.manifest.to_state()}
+        with stage_intro_pack(scope, spec, uploads) as staged:
+            return _publish_intro(scope, staged, chosen)
     except OwnerArgumentError as exc:
         raise HTTPException(400, str(exc)) from exc
     except OwnerForbiddenError as exc:

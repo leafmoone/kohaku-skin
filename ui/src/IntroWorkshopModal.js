@@ -7,10 +7,10 @@
  */
 
 import { Teleport, defineComponent, h, onBeforeUnmount, ref } from "vue"
-import { notify, useExtension, useHost, useLocale } from "@kohakuterrarium/ui-sdk"
+import { notify, useExtension, useLocale } from "@kohakuterrarium/ui-sdk"
 
 import { translateSkinText } from "./i18n.js"
-import { buildApiBase, clampNumber, extractErrorMessage, FX_PRESETS } from "./utils.js"
+import { clampNumber, extractErrorMessage, FX_PRESETS } from "./utils.js"
 
 export const IntroWorkshopModal = defineComponent({
   name: "KohakuSkinIntroWorkshopModal",
@@ -20,7 +20,6 @@ export const IntroWorkshopModal = defineComponent({
   emits: ["close", "created"],
   setup(props, { emit }) {
     const kt = useExtension()
-    const host = useHost()
     const locale = useLocale()
     const tr = (key, params) => translateSkinText(locale.value, key, params)
 
@@ -165,23 +164,7 @@ export const IntroWorkshopModal = defineComponent({
 
       submitting.value = true
       try {
-        let data = null
-        if (kt && kt.api && typeof kt.api.post === "function") {
-          const resp = await kt.api.post("/intros/create", formData)
-          data = resp && resp.data ? resp.data : null
-        } else {
-          const apiBase = buildApiBase(host.value, kt ? kt.package : "kohaku-skin")
-          const resp = await fetch(`${apiBase}/intros/create`, {
-            method: "POST",
-            body: formData,
-            credentials: "same-origin",
-          })
-          if (!resp.ok) {
-            const text = await resp.text()
-            throw new Error(text || `HTTP ${resp.status}`)
-          }
-          data = await resp.json()
-        }
+        const { data } = await kt.api.post("/intros/create", formData)
         notify(tr("skin.toastIntroCreated", { name: cleanName }), "success")
         emit("created", data && data.intro ? data.intro : null)
         emit("close")

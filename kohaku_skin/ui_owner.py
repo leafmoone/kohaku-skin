@@ -35,18 +35,19 @@ from .storage import (
     IntroPack,
     SkinPack,
     StorageScope,
+    commit_skin,
     decode_upload,
     delete_intro,
     delete_skin,
     find_intro,
     find_skin,
-    install_skin,
     list_intros,
     list_skins,
     load_active_payload,
     load_preferences,
     remove_wallpaper,
     save_preferences,
+    stage_skin,
     storage_scope,
     upload_wallpaper,
 )
@@ -129,16 +130,31 @@ class PackageUI(UIOwnerMixin):
         scope = _scope(context)
         if scope.user_dir is None:
             raise OwnerForbiddenError("Sign in to change skin preferences")
-        shared = action in ("rescan_skins", "rescan_intros") or (
-            scope.writable_skins == scope.shared_skins
-            and action == "install_custom_skin"
-        )
+        args = object_fields(args, "args")
+        if action == "install_custom_skin":
+            require_fields(args, ("format", "filename", "content_base64", "activate"))
+            upload_format: Literal["zip", "css"] = require_choice(args.get("format"), _SKIN_UPLOAD_FORMATS, "format")
+            upload_name = filename(args.get("filename"), "filename")
+            activate = require_bool(args.get("activate"), "activate")
+            content = decode_upload(args.get("content_base64"))
+            with stage_skin(scope, upload_format, upload_name, content) as staged, STATE_LOCK:
+                pack = commit_skin(scope, staged)
+                if activate:
+                    try:
+                        preferences = load_preferences(scope)
+                        save_preferences(scope, replace(preferences, skin_enabled=True, active_skin_id=pack.manifest.id))
+                    except (OwnerArgumentError, OwnerForbiddenError, OSError):
+                        pack.directory.rename(staged.directory)
+                        raise
+                invalidate_state_cache(None if scope.writable_skins == scope.shared_skins else scope)
+            return _cached_state(scope)
+        shared = action in ("rescan_skins", "rescan_intros")
         with STATE_LOCK:
             try:
-                self._apply_action(scope, action, object_fields(args, "args"))
+                self._apply_action(scope, action, args)
             finally:
                 # A pack write may have succeeded even if a subsequent preference update failed.
-                if action in ('install_custom_skin', 'delete_custom_skin', 'delete_custom_intro', 'rescan_skins', 'rescan_intros'):
+                if action in ('delete_custom_skin', 'delete_custom_intro', 'rescan_skins', 'rescan_intros'):
                     invalidate_state_cache(None if shared else scope)
                 else:
                     for key in tuple(_STATE_CACHE):
@@ -179,14 +195,6 @@ class PackageUI(UIOwnerMixin):
                 remove_wallpaper(scope, background.uploaded_file)
         elif action == "rescan_skins":
             require_fields(args, ())
-        elif action == "install_custom_skin":
-            require_fields(args, ("format", "filename", "content_base64", "activate"))
-            upload_format: Literal["zip", "css"] = require_choice(args.get("format"), _SKIN_UPLOAD_FORMATS, "format")
-            upload_name = filename(args.get("filename"), "filename")
-            activate = require_bool(args.get("activate"), "activate")
-            pack = install_skin(scope, upload_format, upload_name, decode_upload(args.get("content_base64")))
-            if activate:
-                save_preferences(scope, replace(preferences, skin_enabled=True, active_skin_id=pack.manifest.id))
         elif action == "delete_custom_skin":
             require_fields(args, ("skin_id",))
             skin_id = require_skin_id(args.get("skin_id"), "skin_id")

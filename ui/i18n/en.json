@@ -13,6 +13,7 @@
   "skin.btnActivate": "Activate",
   "skin.btnActive": "Active",
   "skin.btnDelete": "Delete",
+  "skin.btnExportZip": "Export .zip",
   "skin.btnRescan": "Rescan Skins",
   "skin.btnImport": "Import Skin (.zip / .css)",
   "skin.btnTemplate": "Starter Template (.zip)",
