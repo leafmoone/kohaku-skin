@@ -10,20 +10,23 @@
  * Web Audio synth:starlight harmonic generator, and zero-error autoplay unlock UX.
  */
 
-import { Teleport, computed, defineComponent, h, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { Teleport, computed, defineComponent, h, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue"
 import { useLocale } from "@kohakuterrarium/ui-sdk"
 
 import { createFxCanvasController } from "./IntroFxCanvas.js"
+import { preloadImage } from "./imageReady.js"
 import { translateSkinText } from "./i18n.js"
 import {
   buildApiBase,
   buildIntroAssetUrl,
   clampNumber,
   computeLayerOpacity,
+  escapeCssUrl,
   findActiveSubtitle,
   normalizeIntroPrefs,
   normalizeMotionPointPair,
   normalizePointPair,
+  resolveWallpaper,
   smootherstep,
   smoothstep,
 } from "./utils.js"
@@ -57,7 +60,7 @@ export function createIntroPlaybackControl() {
   }
 }
 
-function createStarlightSynth(durationSec, outroStartSec, initialVolume, isMuted) {
+function createStarlightSynth(durationSec, outroStartSec, initialVolume) {
   const AudioCtx =
     typeof window !== "undefined" ? window.AudioContext || window.webkitAudioContext : null
   if (!AudioCtx) return null
@@ -68,7 +71,7 @@ function createStarlightSynth(durationSec, outroStartSec, initialVolume, isMuted
     return null
   }
   const master = ctx.createGain()
-  const baseVol = isMuted ? 0 : clampNumber(initialVolume, 0, 1, 0.85) * 0.22
+  const baseVol = clampNumber(initialVolume, 0, 1, 0.85) * 0.22
   const now = ctx.currentTime
   master.gain.setValueAtTime(0.0001, now)
   master.gain.exponentialRampToValueAtTime(Math.max(0.0001, baseVol), now + 1.4)
@@ -147,10 +150,12 @@ function createStarlightSynth(durationSec, outroStartSec, initialVolume, isMuted
   return { updateGain, unlock, isSuspended, close }
 }
 
-function buildMaskStyle(layer, t) {
+function revealMask(layer, t) {
   const reveal = layer && typeof layer.reveal === "string" ? layer.reveal : "fade"
+  if (reveal !== "radial" && reveal !== "wipe") return ""
   const inSec = clampNumber(layer.in_sec, 0, 120, 0)
-  const inDur = Math.max(0.25, clampNumber(layer.in_dur, 0, 60, 1.2))
+  const inDur = clampNumber(layer.in_dur, 0, 60, 0)
+  if (t >= inSec + inDur) return ""
   const progress = smoothstep(inSec, inSec + inDur, t)
 
   if (reveal === "radial") {
@@ -159,18 +164,91 @@ function buildMaskStyle(layer, t) {
     const oy = `${(origin[1] * 100).toFixed(1)}%`
     const radius = progress * 145
     const feather = Math.min(165, radius + 24)
-    const maskVal = `radial-gradient(circle at ${ox} ${oy}, #000 ${radius.toFixed(1)}%, transparent ${feather.toFixed(1)}%)`
-    return { maskImage: maskVal, WebkitMaskImage: maskVal }
+    return `radial-gradient(circle at ${ox} ${oy}, #000 ${radius.toFixed(1)}%, transparent ${feather.toFixed(1)}%)`
   }
 
-  if (reveal === "wipe") {
-    const edge = progress * 135 - 15
-    const feather = edge + 26
-    const maskVal = `linear-gradient(125deg, #000 ${edge.toFixed(1)}%, transparent ${feather.toFixed(1)}%)`
-    return { maskImage: maskVal, WebkitMaskImage: maskVal }
-  }
+  const edge = progress * 135 - 15
+  const feather = edge + 26
+  return `linear-gradient(125deg, #000 ${edge.toFixed(1)}%, transparent ${feather.toFixed(1)}%)`
+}
 
-  return {}
+function buildLayers(payload, base, dur) {
+  if (payload.mode === "video") return []
+  if (payload.mode === "single") {
+    const url = buildIntroAssetUrl(base, payload.id, payload.auto_stages_image)
+    const focal = normalizePointPair(payload.focal_point, 0.5, 0.45)
+    const stage1 = {
+      in_sec: 0.05,
+      in_dur: Math.max(0.8, dur * 0.28),
+      out_sec: dur * 0.36,
+      out_dur: Math.max(0.6, dur * 0.14),
+      reveal: "radial",
+      origin: focal,
+    }
+    const stage2 = {
+      in_sec: dur * 0.16,
+      in_dur: Math.max(0.8, dur * 0.24),
+      out_sec: dur * 0.5,
+      out_dur: Math.max(0.6, dur * 0.14),
+      reveal: "radial",
+      origin: focal,
+    }
+    const stage3 = {
+      in_sec: dur * 0.34,
+      in_dur: Math.max(0.9, dur * 0.24),
+      out_sec: 0,
+      out_dur: 0,
+      reveal: "radial",
+      origin: focal,
+    }
+    const stages = [
+      { spec: stage1, cls: "ks-intro-layer ks-intro-layer--edge" },
+      { spec: stage2, cls: "ks-intro-layer ks-intro-layer--neon" },
+      { spec: stage3, cls: "ks-intro-layer ks-intro-layer--hero" },
+    ]
+    return stages.map((stage) => ({ ...stage, url }))
+  }
+  const layers = Array.isArray(payload.layers) ? payload.layers : []
+  return layers.map((spec) => ({
+    spec,
+    cls: "ks-intro-layer",
+    url: buildIntroAssetUrl(base, payload.id, spec.src),
+  }))
+}
+
+function paintLayer(layer, elapsed, transform) {
+  const opacity = computeLayerOpacity(layer.spec, elapsed)
+  if (!opacity && !layer.visible) return
+  const style = layer.el.style
+  layer.visible = opacity > 0
+  const alpha = opacity.toFixed(3)
+  if (alpha !== layer.alpha) {
+    layer.alpha = alpha
+    style.opacity = alpha
+  }
+  const mask = opacity ? revealMask(layer.spec, elapsed) : ""
+  if (mask !== (layer.mask || "")) {
+    layer.mask = mask
+    style.maskImage = mask
+    style.webkitMaskImage = mask
+  }
+  if (opacity && layer.transform !== transform) {
+    layer.transform = transform
+    style.transform = transform
+  }
+}
+
+function paintSubtitle(el, sub) {
+  if (!sub) {
+    if (!el.hidden) el.hidden = true
+    return
+  }
+  const [primary, secondary] = el.children
+  if (primary.textContent !== sub.primary) primary.textContent = sub.primary
+  if (secondary.textContent !== sub.secondary) secondary.textContent = sub.secondary
+  if (el.hidden) el.hidden = false
+  const alpha = String(Number(sub.opacity.toFixed(3)))
+  if (el.style.opacity !== alpha) el.style.opacity = alpha
 }
 
 function buildSvgControlIcon(paths) {
@@ -232,18 +310,24 @@ export function createIntroStageComponent(playbackControl) {
 
       const tr = (key, params) => translateSkinText(locale.value, key, params)
 
-      const activePayload = ref(null)
-      const currentTime = ref(0)
-      const outroProgress = ref(0)
+      const activePayload = shallowRef(null)
       const audioMuted = ref(false)
       const audioBlocked = ref(false)
-      const parallaxX = ref(0)
-      const parallaxY = ref(0)
+      const overlayEl = ref(null)
+      const subtitleEl = ref(null)
       const canvasEl = ref(null)
       const videoEl = ref(null)
 
+      let generation = 0
+      let layers = []
       let rafId = null
-      let startPerfMs = 0
+      let readyTimer = null
+      let skipStart = null
+      let skipOpacity = 1
+      let currentTime = 0
+      let outroProgress = 0
+      let parallaxX = 0
+      let parallaxY = 0
       let targetParallaxX = 0
       let targetParallaxY = 0
       let fxController = null
@@ -259,19 +343,9 @@ export function createIntroStageComponent(playbackControl) {
 
       const apiBase = computed(() => buildApiBase(props.hostInfo, props.pkgName))
 
-      const isOutroPhase = computed(() => {
-        const p = activePayload.value
-        if (!p) return false
-        return currentTime.value >= clampNumber(p.outro_start, 0.5, 120, 8.5)
-      })
-
-      const activeSubtitle = computed(() => {
-        const p = activePayload.value
-        if (!p) return null
-        return findActiveSubtitle(p.subtitles, currentTime.value)
-      })
-
       function cleanupMediaAndTimers() {
+        generation += 1
+        clearTimeout(readyTimer)
         if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
           window.cancelAnimationFrame(rafId)
           rafId = null
@@ -294,6 +368,7 @@ export function createIntroStageComponent(playbackControl) {
           synthAudio = null
         }
         if (videoEl.value) {
+          videoEl.value.onloadeddata = videoEl.value.onerror = null
           try {
             videoEl.value.pause()
           } catch (_err) {
@@ -311,16 +386,28 @@ export function createIntroStageComponent(playbackControl) {
         cleanupMediaAndTimers()
         playbackControl.playing.value = false
         activePayload.value = null
-        currentTime.value = 0
-        outroProgress.value = 0
+        currentTime = 0
+        outroProgress = 0
+        layers = []
         audioBlocked.value = false
+      }
+
+      function skipPlayback() {
+        if (skipStart !== null) return
+        if (rafId === null) {
+          finishPlayback()
+          return
+        }
+        skipStart = performance.now()
+        skipOpacity = Number(overlayEl.value.style.opacity)
+        overlayEl.value.style.pointerEvents = "none"
       }
 
       function onWindowKeydown(event) {
         if (!playbackControl.playing.value || !event) return
         if (event.key === "Escape") {
           event.preventDefault()
-          finishPlayback()
+          skipPlayback()
         }
       }
 
@@ -355,15 +442,15 @@ export function createIntroStageComponent(playbackControl) {
       }
 
       function startAudioTrack(payload) {
+        if (audioMuted.value || htmlAudio || synthAudio) return
         const audioSpec = typeof payload.audio === "string" ? payload.audio.trim() : ""
         if (!audioSpec) return
         const vol = introPrefs.value.volume
-        const muted = audioMuted.value
         const dur = clampNumber(payload.duration, 2, 120, 11.5)
         const outroStart = clampNumber(payload.outro_start, 0.5, dur, Math.max(0.5, dur - 2.2))
 
         if (audioSpec === "synth:starlight") {
-          synthAudio = createStarlightSynth(dur, outroStart, vol, muted)
+          synthAudio = createStarlightSynth(dur, outroStart, vol)
           if (synthAudio && synthAudio.isSuspended()) {
             audioBlocked.value = true
           }
@@ -375,8 +462,8 @@ export function createIntroStageComponent(playbackControl) {
         if (!url) return
         const audio = new Audio(url)
         audio.preload = "auto"
-        audio.volume = muted ? 0 : vol
-        audio.muted = muted
+        audio.volume = vol * (1 - outroProgress)
+        if (currentTime > 0) audio.currentTime = currentTime
         htmlAudio = audio
         const playPromise = audio.play()
         if (playPromise && typeof playPromise.catch === "function") {
@@ -389,34 +476,39 @@ export function createIntroStageComponent(playbackControl) {
       }
 
       function unlockOrToggleAudio() {
+        if (!activePayload.value || skipStart !== null) return
         if (audioBlocked.value) {
           audioBlocked.value = false
           audioMuted.value = false
           if (synthAudio) {
             void synthAudio.unlock()
-            synthAudio.updateGain(introPrefs.value.volume, false, 1 - outroProgress.value)
+            synthAudio.updateGain(introPrefs.value.volume, false, 1 - outroProgress)
           }
           if (htmlAudio) {
             htmlAudio.muted = false
-            htmlAudio.volume = introPrefs.value.volume * (1 - outroProgress.value)
+            htmlAudio.volume = introPrefs.value.volume * (1 - outroProgress)
             try {
-              if (Number.isFinite(htmlAudio.duration) && currentTime.value < htmlAudio.duration) {
-                htmlAudio.currentTime = currentTime.value
+              if (Number.isFinite(htmlAudio.duration) && currentTime < htmlAudio.duration) {
+                htmlAudio.currentTime = currentTime
               }
             } catch (_err) {
               // Ignore seek errors before metadata ready.
             }
-            void htmlAudio.play().catch(() => {})
+            const audio = htmlAudio
+            void audio.play().catch(() => {
+              if (htmlAudio === audio) audioBlocked.value = true
+            })
           }
           if (videoEl.value) {
             videoEl.value.muted = false
-            videoEl.value.volume = introPrefs.value.volume * (1 - outroProgress.value)
+            videoEl.value.volume = introPrefs.value.volume * (1 - outroProgress)
           }
           return
         }
 
         audioMuted.value = !audioMuted.value
-        const fade = 1 - outroProgress.value
+        if (!audioMuted.value && rafId !== null) startAudioTrack(activePayload.value)
+        const fade = 1 - outroProgress
         if (synthAudio) {
           synthAudio.updateGain(introPrefs.value.volume, audioMuted.value, fade)
         }
@@ -433,26 +525,55 @@ export function createIntroStageComponent(playbackControl) {
       async function beginPlayback(payload) {
         if (!payload || typeof payload !== "object" || !payload.id) return
         cleanupMediaAndTimers()
+        const id = generation
+        const dur = clampNumber(payload.duration, 2, 120, 11.5)
+        const outroStart = clampNumber(payload.outro_start, 0.5, dur, Math.max(0.5, dur - 2.2))
+        layers = buildLayers(payload, apiBase.value, dur)
+        const first = layers.reduce((best, layer) => {
+          if (!layer.url) return best
+          return !best || (layer.spec.in_sec || 0) < (best.spec.in_sec || 0) ? layer : best
+        }, null)
+        let firstReady = preloadImage(first?.url)
+        const wallpaper = resolveWallpaper(props.ownerState, apiBase.value)
+        if (wallpaper) void preloadImage(wallpaper.kind === "video" ? wallpaper.posterUrl : wallpaper.url)
 
-        activePayload.value = payload
-        currentTime.value = 0
-        outroProgress.value = 0
+        // Key the DOM by playback so replay cannot inherit a partially revealed layer.
+        activePayload.value = { ...payload }
+        currentTime = 0
+        outroProgress = 0
+        skipStart = null
         audioMuted.value = Boolean(introPrefs.value.muted)
         audioBlocked.value = false
-        parallaxX.value = 0
-        parallaxY.value = 0
-        targetParallaxX = 0
-        targetParallaxY = 0
+        parallaxX = parallaxY = targetParallaxX = targetParallaxY = 0
         playbackControl.playing.value = true
+        window.addEventListener("keydown", onWindowKeydown, true)
+        window.addEventListener("pointermove", onWindowPointerMove)
+        keyListenerBound = true
 
         await nextTick()
+        if (id !== generation || !playbackControl.playing.value) return
+        const overlay = overlayEl.value
+        const nodes = overlay.querySelectorAll(".ks-intro-layer")
+        layers.forEach((layer, idx) => { layer.el = nodes[idx] })
+        const video = videoEl.value
+        if (video && video.readyState < 2) {
+          firstReady = new Promise((resolve) => {
+            video.onloadeddata = video.onerror = resolve
+          })
+        }
+        await Promise.race([
+          firstReady,
+          new Promise((resolve) => { readyTimer = setTimeout(resolve, 1200) }),
+        ])
+        if (id !== generation || !playbackControl.playing.value) return
+        clearTimeout(readyTimer)
+        if (video) video.onloadeddata = video.onerror = null
 
-        if (!playbackControl.playing.value || !activePayload.value) return
-
-        if (canvasEl.value) {
+        if (canvasEl.value && payload.fx_preset !== "minimal-clean") {
           fxController = createFxCanvasController(canvasEl.value, {
             preset: payload.fx_preset,
             mode: "intro",
+            externalClock: true,
             bursts: computeEffectiveBursts(payload),
             doc: typeof document !== "undefined" ? document : null,
             win: typeof window !== "undefined" ? window : null,
@@ -460,17 +581,18 @@ export function createIntroStageComponent(playbackControl) {
           fxController.start()
         }
 
-        if (payload.mode === "video" && videoEl.value) {
-          videoEl.value.currentTime = 0
-          videoEl.value.muted = audioMuted.value
-          videoEl.value.volume = audioMuted.value ? 0 : introPrefs.value.volume
-          const vp = videoEl.value.play()
+        if (video) {
+          video.muted = audioMuted.value
+          video.volume = audioMuted.value ? 0 : introPrefs.value.volume
+          const vp = video.play()
           if (vp && typeof vp.catch === "function") {
             vp.catch(() => {
-              if (videoEl.value) {
-                videoEl.value.muted = true
+              if (id === generation && !video.muted) {
+                video.muted = true
                 audioBlocked.value = true
-                void videoEl.value.play().catch(() => {})
+                void video.play().catch(() => {
+                  // Keep the decoded frame visible if muted autoplay is also blocked.
+                })
               }
             })
           }
@@ -478,57 +600,50 @@ export function createIntroStageComponent(playbackControl) {
 
         startAudioTrack(payload)
 
-        if (!keyListenerBound && typeof window !== "undefined") {
-          window.addEventListener("keydown", onWindowKeydown, true)
-          window.addEventListener("pointermove", onWindowPointerMove)
-          keyListenerBound = true
-        }
+        const start = performance.now()
+        const tick = (stamp) => {
+          if (id !== generation || !playbackControl.playing.value) return
+          const elapsed = Math.max(0, (stamp - start) / 1000)
+          currentTime = elapsed
+          parallaxX += (targetParallaxX - parallaxX) * 0.08
+          parallaxY += (targetParallaxY - parallaxY) * 0.08
+          const breath = 1.02 + 0.045 * smoothstep(0, dur, elapsed)
+          const tx = (-parallaxX * 14).toFixed(1)
+          const ty = (-parallaxY * 10).toFixed(1)
+          const transform = `translate3d(${tx}px, ${ty}px, 0) scale(${breath.toFixed(4)})`
+          for (const layer of layers) paintLayer(layer, elapsed, transform)
+          if (video) video.style.transform = transform
+          paintSubtitle(subtitleEl.value, findActiveSubtitle(payload.subtitles, elapsed))
 
-        const dur = clampNumber(payload.duration, 2, 120, 11.5)
-        const outroStart = clampNumber(payload.outro_start, 0.5, dur, Math.max(0.5, dur - 2.2))
-        startPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now()
-
-        const tick = () => {
-          if (!playbackControl.playing.value || !activePayload.value) return
-          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()
-          const elapsed = Math.max(0, (nowMs - startPerfMs) / 1000)
-          currentTime.value = elapsed
-
-          parallaxX.value += (targetParallaxX - parallaxX.value) * 0.08
-          parallaxY.value += (targetParallaxY - parallaxY.value) * 0.08
-
-          const outro = elapsed >= outroStart ? smootherstep(outroStart, dur, elapsed) : 0
-          outroProgress.value = outro
-
+          const skip = skipStart === null ? 0 : smoothstep(skipStart, skipStart + 200, stamp)
+          const fade = (1 - smootherstep(outroStart, dur, elapsed)) * (1 - skip)
+          outroProgress = 1 - fade
+          if (elapsed >= outroStart && overlay.style.pointerEvents !== "none") {
+            overlay.style.pointerEvents = "none"
+          }
+          const alpha = skipStart === null
+            ? smoothstep(0, 0.18, elapsed) * fade
+            : Math.min(fade, skipOpacity * (1 - skip))
+          if (overlay.style.opacity !== String(alpha)) overlay.style.opacity = String(alpha)
           if (fxController) {
             fxController.setTime(elapsed)
-            fxController.setOutroFade(outro)
-            fxController.setParallax(parallaxX.value, parallaxY.value)
+            fxController.setOutroFade(outroProgress)
+            fxController.setParallax(parallaxX, parallaxY)
+            fxController.draw(stamp)
           }
-
-          const fade = 1 - outro
-          if (synthAudio) {
-            synthAudio.updateGain(introPrefs.value.volume, audioMuted.value, fade)
+          if (fade < 1) {
+            const volume = audioMuted.value ? 0 : introPrefs.value.volume * fade
+            if (synthAudio) synthAudio.updateGain(introPrefs.value.volume, audioMuted.value, fade)
+            if (htmlAudio && !audioBlocked.value) htmlAudio.volume = volume
+            if (video && !audioBlocked.value) video.volume = volume
           }
-          if (htmlAudio && !audioBlocked.value) {
-            htmlAudio.volume = audioMuted.value ? 0 : introPrefs.value.volume * fade
-          }
-          if (videoEl.value && !audioBlocked.value) {
-            videoEl.value.volume = audioMuted.value ? 0 : introPrefs.value.volume * fade
-          }
-
-          if (elapsed >= dur) {
+          if (elapsed >= dur || skip >= 1) {
             finishPlayback()
             return
           }
-          if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-            rafId = window.requestAnimationFrame(tick)
-          }
-        }
-
-        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
           rafId = window.requestAnimationFrame(tick)
         }
+        rafId = window.requestAnimationFrame(tick)
       }
 
       function onBackdropClick() {
@@ -536,7 +651,7 @@ export function createIntroStageComponent(playbackControl) {
           unlockOrToggleAudio()
           return
         }
-        finishPlayback()
+        skipPlayback()
       }
 
       watch(
@@ -578,17 +693,10 @@ export function createIntroStageComponent(playbackControl) {
       )
 
       onBeforeUnmount(() => {
-        cleanupMediaAndTimers()
+        finishPlayback()
       })
 
       function renderLayers(payload) {
-        const t = currentTime.value
-        const dur = clampNumber(payload.duration, 2, 120, 11.5)
-        const breath = 1.02 + 0.045 * smoothstep(0, dur, t)
-        const tx = (-parallaxX.value * 14).toFixed(1)
-        const ty = (-parallaxY.value * 10).toFixed(1)
-        const cameraTransform = `translate3d(${tx}px, ${ty}px, 0) scale(${breath.toFixed(4)})`
-
         if (payload.mode === "video") {
           const videoUrl = buildIntroAssetUrl(apiBase.value, payload.id, payload.video)
           return [
@@ -597,97 +705,32 @@ export function createIntroStageComponent(playbackControl) {
               class: "ks-intro-video",
               src: videoUrl,
               playsinline: true,
-              autoplay: true,
+              preload: "auto",
               muted: audioMuted.value,
-              style: { transform: cameraTransform },
               "data-testid": "ks-intro-video",
             }),
           ]
         }
 
-        if (payload.mode === "single") {
-          const imgUrl = buildIntroAssetUrl(apiBase.value, payload.id, payload.auto_stages_image)
-          const focal = normalizePointPair(payload.focal_point, 0.5, 0.45)
-          const stage1 = {
-            in_sec: 0.05,
-            in_dur: Math.max(0.8, dur * 0.28),
-            out_sec: dur * 0.36,
-            out_dur: Math.max(0.6, dur * 0.14),
-            reveal: "radial",
-            origin: focal,
-          }
-          const stage2 = {
-            in_sec: dur * 0.16,
-            in_dur: Math.max(0.8, dur * 0.24),
-            out_sec: dur * 0.5,
-            out_dur: Math.max(0.6, dur * 0.14),
-            reveal: "radial",
-            origin: focal,
-          }
-          const stage3 = {
-            in_sec: dur * 0.34,
-            in_dur: Math.max(0.9, dur * 0.24),
-            out_sec: 0,
-            out_dur: 0,
-            reveal: "radial",
-            origin: focal,
-          }
-          const stages = [
-            { spec: stage1, cls: "ks-intro-layer ks-intro-layer--edge" },
-            { spec: stage2, cls: "ks-intro-layer ks-intro-layer--neon" },
-            { spec: stage3, cls: "ks-intro-layer ks-intro-layer--hero" },
-          ]
-          return stages.map((entry, idx) => {
-            const opacity = computeLayerOpacity(entry.spec, t)
-            const mask = buildMaskStyle(entry.spec, t)
-            return h("div", {
-              key: `single-${idx}`,
-              class: entry.cls,
-              style: {
-                backgroundImage: imgUrl ? `url("${imgUrl}")` : "none",
-                opacity: opacity.toFixed(3),
-                transform: cameraTransform,
-                ...mask,
-              },
-            })
-          })
-        }
-
-        const layers = Array.isArray(payload.layers) ? payload.layers : []
-        return layers.map((layer, idx) => {
-          const opacity = computeLayerOpacity(layer, t)
-          const mask = buildMaskStyle(layer, t)
-          const url = buildIntroAssetUrl(apiBase.value, payload.id, layer.src)
-          return h("div", {
-            key: `layer-${idx}-${layer.src}`,
-            class: "ks-intro-layer",
-            style: {
-              backgroundImage: url ? `url("${url}")` : "none",
-              opacity: opacity.toFixed(3),
-              transform: cameraTransform,
-              ...mask,
-            },
-          })
-        })
+        return layers.map((layer, idx) => h("div", {
+          key: idx,
+          class: layer.cls,
+          style: { backgroundImage: layer.url ? `url("${escapeCssUrl(layer.url)}")` : "none" },
+        }))
       }
 
       return () => {
         const payload = activePayload.value
         if (!playbackControl.playing.value || !payload) return null
 
-        const overlayOpacity = (1 - outroProgress.value).toFixed(3)
-        const sub = activeSubtitle.value
-
         return h(Teleport, { to: "body" }, [
           h(
             "div",
             {
               id: "kohaku-skin-intro-overlay",
-              class: ["ks-intro-overlay", isOutroPhase.value ? "is-outro" : ""],
-              style: {
-                opacity: overlayOpacity,
-                pointerEvents: isOutroPhase.value ? "none" : "auto",
-              },
+              key: generation,
+              ref: overlayEl,
+              class: "ks-intro-overlay",
               "data-testid": "ks-intro-overlay",
               onClick: onBackdropClick,
             },
@@ -736,22 +779,14 @@ export function createIntroStageComponent(playbackControl) {
                 "aria-hidden": "true",
                 "data-testid": "ks-intro-fx-canvas",
               }),
-              sub
-                ? h(
-                    "div",
-                    {
-                      class: "ks-intro-subtitles",
-                      style: { opacity: sub.opacity.toFixed(3) },
-                      "data-testid": "ks-intro-subtitles",
-                    },
-                    [
-                      sub.primary ? h("div", { class: "ks-intro-sub-primary" }, sub.primary) : null,
-                      sub.secondary
-                        ? h("div", { class: "ks-intro-sub-secondary" }, sub.secondary)
-                        : null,
-                    ],
-                  )
-                : null,
+              h("div", {
+                ref: subtitleEl,
+                class: "ks-intro-subtitles",
+                "data-testid": "ks-intro-subtitles",
+              }, [
+                h("div", { class: "ks-intro-sub-primary" }),
+                h("div", { class: "ks-intro-sub-secondary" }),
+              ]),
               h(
                 "div",
                 {
@@ -797,7 +832,7 @@ export function createIntroStageComponent(playbackControl) {
                       type: "button",
                       class: "ks-intro-ctrl-btn",
                       "data-testid": "ks-intro-skip",
-                      onClick: finishPlayback,
+                      onClick: skipPlayback,
                     },
                     [h("span", null, tr("skin.introBtnSkip", {}))],
                   ),

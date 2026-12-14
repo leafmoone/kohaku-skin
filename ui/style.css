@@ -18,6 +18,12 @@
   overflow: hidden;
 }
 
+html[data-ks-bg-active="true"] #kohaku-skin-bg-root,
+#kohaku-skin-bg-root .ks-bg-image,
+#kohaku-skin-bg-root .ks-bg-video {
+  background-color: var(--ks-eff-bg);
+}
+
 #kohaku-skin-bg-root .ks-bg-image {
   position: absolute;
   inset: 0;
@@ -25,7 +31,21 @@
   background-size: var(--ks-bg-fit, cover);
   background-position: center center;
   background-repeat: no-repeat;
-  transition: opacity 0.25s ease;
+}
+
+@keyframes ks-bg-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+#kohaku-skin-bg-root .ks-bg-image,
+#kohaku-skin-bg-root .ks-bg-video.is-ready {
+  animation: ks-bg-enter var(--ks-bg-enter-time, 240ms) ease-out;
+}
+
+#kohaku-skin-bg-root .ks-bg-video:not(.is-ready),
+html:not([data-ks-bg-active]) #kohaku-skin-bg-root .ks-bg-dimmer {
+  opacity: 0;
 }
 
 #kohaku-skin-bg-root .ks-bg-dimmer {
@@ -223,6 +243,15 @@ html[data-ks-bg-active="true"] {
     0 1px 2px color-mix(in srgb, white calc(var(--ks-readability, 0.55) * 85%), transparent),
     0 0 1px color-mix(in srgb, white calc(var(--ks-readability, 0.55) * 58%), transparent);
   --ks-plate-blur: calc(var(--ks-backdrop-blur, 14px) * 0.75);
+  --ks-surface-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  --ks-plate-filter: blur(var(--ks-plate-blur)) saturate(130%);
+  --ks-plate-filter-strong: blur(var(--ks-plate-blur)) saturate(135%);
+}
+
+html[data-ks-bg-active="true"][data-ks-blur-off] {
+  --ks-surface-filter: none;
+  --ks-plate-filter: none;
+  --ks-plate-filter-strong: none;
 }
 
 html.dark[data-ks-bg-active="true"] {
@@ -282,8 +311,8 @@ html[data-ks-bg-active="true"] .kt-rail-pane {
     transparent
   ) !important;
   border-color: var(--ks-session-border) !important;
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 html[data-ks-bg-active="true"] .kt-tab-strip,
@@ -294,8 +323,8 @@ html[data-ks-bg-active="true"] .kt-macro-shell [class*="bg-[var(--kt-shell-strip
     transparent
   ) !important;
   border-color: var(--ks-session-border) !important;
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 html[data-ks-bg-active="true"] .kt-v2 {
@@ -332,8 +361,8 @@ html[data-ks-bg-active="true"] .kt-v2-chrome,
 html[data-ks-bg-active="true"] .kt-v2-panel,
 html[data-ks-bg-active="true"] .kt-v2-card,
 html[data-ks-bg-active="true"] .kt-v2-float {
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 html[data-ks-bg-active="true"] .kt-v2-card,
@@ -348,8 +377,8 @@ html[data-ks-bg-active="true"] .card {
     transparent
   ) !important;
   border-color: var(--ks-session-border) !important;
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 /* ViewProposalBar frosted readability over custom wallpapers without altering native semantic accents */
@@ -363,8 +392,8 @@ html[data-ks-bg-active="true"] [data-test="view-proposal"] {
   border-color: var(--ks-session-border-strong) !important;
   color: var(--ks-text, var(--color-text));
   box-shadow: inset 0 1px 0 var(--ks-session-inner-highlight), var(--ks-session-shadow);
-  backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(135%);
+  backdrop-filter: var(--ks-plate-filter-strong);
+  -webkit-backdrop-filter: var(--ks-plate-filter-strong);
   text-shadow: var(--ks-text-halo);
 }
 
@@ -423,8 +452,8 @@ html[data-ks-bg-active="true"] .ks-settings-banner {
     transparent
   ) !important;
   border-color: var(--ks-session-border-strong) !important;
-  backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(130%);
-  -webkit-backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(130%);
+  backdrop-filter: var(--ks-plate-filter);
+  -webkit-backdrop-filter: var(--ks-plate-filter);
 }
 
 html[data-ks-bg-active="true"] [data-settings-layout] h1,
@@ -452,8 +481,8 @@ html[data-ks-bg-active="true"] .kt-conversation-user-bubble {
   ) !important;
   border: 1px solid var(--ks-session-border-strong) !important;
   box-shadow: inset 0 1px 0 var(--ks-session-inner-highlight), var(--ks-session-shadow);
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 /* Internal dividers and tinted hairlines inside conversation blocks (border contrast only) */
@@ -480,8 +509,8 @@ html[data-ks-bg-active="true"] .kt-conversation-host .kt-conversation-banner {
   ) !important;
   border-color: var(--ks-session-border-strong) !important;
   box-shadow: inset 0 1px 0 var(--ks-session-inner-highlight), var(--ks-session-shadow);
-  backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(130%);
-  -webkit-backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(130%);
+  backdrop-filter: var(--ks-plate-filter);
+  -webkit-backdrop-filter: var(--ks-plate-filter);
 }
 
 html[data-ks-bg-active="true"] .kt-conversation-host .kt-conversation-part [class*="text-warm-"],
@@ -563,8 +592,8 @@ html[data-ks-bg-active="true"] .kt-chat-composer__shell::before {
   border-radius: inherit;
   pointer-events: none;
   z-index: -1;
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 html[data-ks-bg-active="true"] .kt-chat-composer__shell:has(.el-overlay:not([style*="display: none"])) {
@@ -602,8 +631,8 @@ html[data-ks-bg-active="true"] [data-test="new-session"] > section.kt-v2-float,
 html[data-ks-bg-active="true"] [data-test="add-dialog"] > section.kt-v2-float {
   background-color: color-mix(in srgb, var(--ks-eff-panel) 94%, transparent) !important;
   border-color: var(--ks-session-border-strong) !important;
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%) !important;
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%) !important;
+  backdrop-filter: var(--ks-surface-filter) !important;
+  -webkit-backdrop-filter: var(--ks-surface-filter) !important;
 }
 
 /* Lift tab-strip stacking context when its inline NewTabMenu dropdown is open */
@@ -616,8 +645,8 @@ html[data-ks-bg-active="true"] .kt-tab-strip:has(> .absolute) {
 html[data-ks-bg-active="true"] .el-drawer.model-switcher-drawer {
   background-color: color-mix(in srgb, var(--ks-eff-panel) 94%, transparent) !important;
   border-left: 1px solid var(--ks-session-border-strong) !important;
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 /* Frosted reading plates for unbubbled assistant and channel messages */
@@ -641,8 +670,8 @@ html[data-ks-bg-active="true"][data-ks-plate="true"]
   border-radius: var(--ks-radius, 0.75rem);
   padding: 0.65rem 0.9rem;
   box-shadow: inset 0 1px 0 var(--ks-session-inner-highlight), var(--ks-session-shadow);
-  backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(130%);
-  -webkit-backdrop-filter: blur(var(--ks-plate-blur, 10px)) saturate(130%);
+  backdrop-filter: var(--ks-plate-filter);
+  -webkit-backdrop-filter: var(--ks-plate-filter);
 }
 
 /* Restrained micro text halo for crisp legibility over detailed wallpaper areas */
@@ -959,6 +988,7 @@ html[data-ks-bg-active="true"] .kt-conversation-host textarea {
 }
 
 .ks-dock-popover {
+  position: fixed;
   width: 22rem;
   max-width: calc(100vw - 2rem);
   max-height: min(62vh, 28rem);
@@ -979,8 +1009,8 @@ html[data-ks-bg-active="true"] .ks-dock-popover {
     var(--ks-eff-float, var(--color-surface, #ffffff)) calc(var(--ks-surface-alpha, 0.78) * 100%),
     transparent
   );
-  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
-  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  backdrop-filter: var(--ks-surface-filter);
+  -webkit-backdrop-filter: var(--ks-surface-filter);
 }
 
 .ks-dock-popover-header {
@@ -1253,17 +1283,21 @@ html[data-ks-bg-active="true"] .ks-dock-popover {
   }
 }
 
-#kohaku-skin-bg-root[data-ks-live-image="true"] .ks-bg-image {
+#kohaku-skin-bg-root .ks-bg-image.is-live {
   inset: -2%;
   width: 104%;
   height: 104%;
   will-change: transform;
-  animation: ks-live-image-breathe 14s ease-in-out infinite alternate;
+  animation:
+    ks-bg-enter var(--ks-bg-enter-time, 240ms) ease-out,
+    ks-live-image-breathe 14s ease-in-out infinite alternate;
   transition: transform 0.25s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #kohaku-skin-bg-root[data-ks-live-image="true"] .ks-bg-image {
+  #kohaku-skin-bg-root .ks-bg-image,
+  #kohaku-skin-bg-root .ks-bg-video.is-ready,
+  #kohaku-skin-bg-root .ks-bg-image.is-live {
     animation: none;
     transform: none;
   }
@@ -1283,6 +1317,7 @@ html[data-ks-bg-active="true"] .ks-dock-popover {
   z-index: 2147483000;
   overflow: hidden;
   background: #060913;
+  opacity: 0;
   user-select: none;
   will-change: opacity;
 }
@@ -1292,6 +1327,10 @@ html[data-ks-bg-active="true"] .ks-dock-popover {
   width: 0;
   height: 0;
   pointer-events: none;
+}
+
+.ks-intro-layer {
+  opacity: 0;
 }
 
 .ks-intro-layer,
@@ -1304,7 +1343,6 @@ html[data-ks-bg-active="true"] .ks-dock-popover {
   background-position: center center;
   background-repeat: no-repeat;
   object-fit: cover;
-  will-change: transform, opacity;
   pointer-events: none;
 }
 
@@ -1373,7 +1411,7 @@ html[data-ks-bg-active="true"] .ks-dock-popover {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
-  pointer-events: auto;
+  pointer-events: inherit;
 }
 
 .ks-intro-ctrl-btn {

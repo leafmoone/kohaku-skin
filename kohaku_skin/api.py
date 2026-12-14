@@ -4,9 +4,10 @@ import json
 import mimetypes
 from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import replace
+from email.utils import parsedate
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
-from typing import Annotated, Protocol
+from typing import Annotated, Literal, Protocol
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -43,8 +44,10 @@ from .storage import (
     stage_intro_pack,
     stage_intro_zip,
     storage_scope,
+    valid_pack_directory,
+    validate_intro_media,
 )
-from .ui_owner import STATE_LOCK, invalidate_state_cache
+from .ui_owner import STATE_LOCK, invalidate_state_cache, pack_catalog
 
 _BODY_LIMIT = MAX_INTRO_BYTES + 1024 * 1024
 _BODY_LIMIT_DETAIL = "Intro multipart request exceeds the upload limit"
@@ -98,31 +101,59 @@ def _read_scope(request: Request, user: _User | None) -> StorageScope:
     return storage_scope(config.multi_user_enabled, user.id if user is not None else None, False)
 
 
-def _asset_response(path: Path) -> FileResponse:
+def _not_modified(request: Request, response: FileResponse) -> bool:
+    if "range" in request.headers:
+        return False
+    if tags := request.headers.getlist("if-none-match"):
+        etag = response.headers["etag"]
+        return any(tag.strip().removeprefix("W/") in ("*", etag) for value in tags for tag in value.split(","))
+    if since := request.headers.get("if-modified-since"):
+        client, server = parsedate(since), parsedate(response.headers["last-modified"])
+        return client is not None and server is not None and client >= server
+    return False
+
+
+def _asset_response(request: Request, path: Path, kind: Literal["skin", "intro", "wallpaper"]) -> Response:
+    info = path.stat()
     suffix = path.suffix.lower()
-    media_type = IMAGE_TYPES.get(suffix) or FONT_TYPES.get(suffix) or mimetypes.guess_type(path.name)[0]
-    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-cache"}
+    if kind == "intro":
+        validate_intro_media(path, info)
+        media_type = INTRO_MEDIA_TYPES[suffix]
+    else:
+        media_type = IMAGE_TYPES.get(suffix) or FONT_TYPES.get(suffix) or mimetypes.guess_type(path.name)[0]
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=31536000, immutable" if kind == "wallpaper" else "private, no-cache",
+        "Vary": "Cookie, Authorization",
+    }
     if media_type == "image/svg+xml":
-        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
-    if media_type and (media_type.startswith(("image/", "font/", "audio/", "video/")) or media_type == "text/css"):
-        return FileResponse(path, media_type=media_type, headers=headers)
-    return FileResponse(path, media_type="application/octet-stream", filename=path.name, headers=headers)
+        headers["Content-Security-Policy"] = (
+            "default-src 'none'; sandbox" if kind == "intro" else "default-src 'none'; style-src 'unsafe-inline'"
+        )
+    inline = media_type and (media_type.startswith(("image/", "font/", "audio/", "video/")) or media_type == "text/css")
+    response = FileResponse(path, stat_result=info, headers=headers, filename=None if inline else path.name,
+                            media_type=media_type if inline else "application/octet-stream")
+    if _not_modified(request, response):
+        headers.update({key: response.headers[key] for key in ("etag", "last-modified")})
+        return Response(status_code=304, headers=headers)
+    return response
 
 
 @router.get("/skins/{skin_id}/assets/{asset_path:path}")
 def skin_asset(
     skin_id: str, asset_path: str, request: Request, user: Annotated[_User | None, Depends(require_user)]
-) -> FileResponse:
+) -> Response:
     scope = _read_scope(request, user)
+    skins, _ = pack_catalog(scope)
+    pack = skins.get(skin_id)
     try:
-        pack = find_skin(scope, skin_id)
-        if pack is not None:
+        if pack is not None and valid_pack_directory(scope, pack):
             path = resolve_file(pack.directory, asset_path)
             if path is None and not asset_path.startswith("assets/"):
                 path = resolve_file(pack.directory, f"assets/{asset_path}")
             if path is not None:
-                return _asset_response(path)
-    except OwnerArgumentError as exc:
+                return _asset_response(request, path, "skin")
+    except (OwnerArgumentError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail="Skin asset not found") from exc
     raise HTTPException(status_code=404, detail="Skin asset not found")
 
@@ -130,15 +161,15 @@ def skin_asset(
 @router.get("/wallpapers/{filename}")
 def wallpaper(
     filename: str, request: Request, user: Annotated[_User | None, Depends(require_user)]
-) -> FileResponse:
+) -> Response:
     directory = _read_scope(request, user).wallpapers
     try:
         validate_filename(filename, "filename")
         if directory is not None and Path(filename).suffix.lower() in IMAGE_TYPES:
             path = resolve_file(directory, filename)
             if path is not None and path.suffix.lower() in IMAGE_TYPES:
-                return _asset_response(path)
-    except OwnerArgumentError as exc:
+                return _asset_response(request, path, "wallpaper")
+    except (OwnerArgumentError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail="Wallpaper not found") from exc
     raise HTTPException(status_code=404, detail="Wallpaper not found")
 
@@ -173,22 +204,19 @@ def _intro_or_404(scope: StorageScope, intro_id: str) -> IntroPack:
 
 
 @router.get("/intros/{intro_id}/assets/{asset_path:path}")
-def intro_media(intro_id: str, asset_path: str, request: Request, user: _AuthUser) -> FileResponse:
-    pack = _intro_or_404(_read_scope(request, user), intro_id)
+def intro_media(intro_id: str, asset_path: str, request: Request, user: _AuthUser) -> Response:
+    scope = _read_scope(request, user)
+    _, intros = pack_catalog(scope)
+    pack = intros.get(intro_id)
+    if pack is None or not valid_pack_directory(scope, pack):
+        raise HTTPException(404, "Intro not found")
     try:
         path = intro_asset(pack, asset_path)
-    except OwnerArgumentError as exc:
+        if path is not None:
+            return _asset_response(request, path, "intro")
+    except (OwnerArgumentError, FileNotFoundError) as exc:
         raise HTTPException(404, "Intro asset not found") from exc
-    if path is None:
-        raise HTTPException(404, "Intro asset not found")
-    headers = {
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "private, no-cache",
-        "Vary": "Cookie, Authorization",
-    }
-    if path.suffix.lower() == ".svg":
-        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-    return FileResponse(path, media_type=INTRO_MEDIA_TYPES[path.suffix.lower()], headers=headers)
+    raise HTTPException(404, "Intro asset not found")
 
 
 def _zip_headers(name: str) -> dict[str, str]:

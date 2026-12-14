@@ -15,11 +15,11 @@ import {
 } from "@kohakuterrarium/ui-sdk"
 
 import {
-  applyDockHostPosition,
   computePopoverStyle,
   findDockPillBar,
   isElementVisible,
   removeInjectedDockButtons,
+  resolveCssZoom,
   shouldShowFallbackFab,
   syncDockButtons,
 } from "./dockPosition.js"
@@ -198,7 +198,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       const alphaDraft = ref(0.76)
       const readabilityDraft = ref(0.55)
       const blurDraft = ref(14)
-      const popoverStyle = ref(computePopoverStyle(docRef, winRef, null))
+      const popoverStyle = ref(null)
 
       let activeAnchorEl = null
       let returnFocusEl = null
@@ -210,6 +210,8 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       const observedComposerEls = new Set()
       let pendingRafId = null
       let listenersBound = false
+      let lastZoom = 1
+      let zoomOnly = false
 
       const bgSliderScheduler = createMergedPatchScheduler(
         160,
@@ -258,7 +260,11 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       const pkgName = computed(() => (kt && kt.package ? String(kt.package) : "kohaku-skin"))
 
       function refreshPopoverPosition() {
-        popoverStyle.value = computePopoverStyle(docRef, winRef, activeAnchorEl)
+        if (!open.value) return
+        const next = computePopoverStyle(docRef, winRef, activeAnchorEl)
+        if (next.right !== popoverStyle.value?.right || next.bottom !== popoverStyle.value?.bottom) {
+          popoverStyle.value = next
+        }
       }
 
       function toggleFromAnchor(anchorEl, event) {
@@ -268,7 +274,6 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         }
         if (anchorEl) activeAnchorEl = anchorEl
         returnFocusEl = anchorEl || docRef?.activeElement
-        refreshPopoverPosition()
         open.value = true
         // Keyboard activation produces a click with zero detail. Commands have no event.
         if (!event || event.detail === 0) {
@@ -283,17 +288,6 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       }
 
       panelControl.setToggleHook(toggleFromAnchor)
-
-      function refreshAllDockPositions() {
-        if (!docRef || typeof docRef.querySelectorAll !== "function") return
-        const storageRef = winRef && typeof winRef.localStorage === "object" ? winRef.localStorage : null
-        for (const dockEl of docRef.querySelectorAll('[data-test="v2-dock"]')) {
-          applyDockHostPosition(dockEl, docRef, winRef, storageRef)
-        }
-        if (open.value) {
-          refreshPopoverPosition()
-        }
-      }
 
       function observeComposerHeight() {
         if (!docRef || typeof ResizeObserver === "undefined" || typeof docRef.querySelectorAll !== "function") {
@@ -317,9 +311,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         }
         observedComposerEls.clear()
         if (targets.length === 0) return
-        resizeObserver = new ResizeObserver(() => {
-          refreshAllDockPositions()
-        })
+        resizeObserver = new ResizeObserver(() => scheduleDockSync(false))
         for (const el of targets) {
           observedComposerEls.add(el)
           resizeObserver.observe(el)
@@ -361,7 +353,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
           return
         }
 
-        const chainSet = new Set()
+        const chainSet = new Set(docRef.querySelectorAll(".kt-v2-chatcol"))
         for (const pillBar of mountedBars) {
           let cur = pillBar
           while (cur) {
@@ -398,8 +390,11 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         observingBody = false
       }
 
-      function syncAllDocks() {
+      function syncAllDocks(checkZoomOnly) {
         if (!docRef) return
+        const zoom = resolveCssZoom(docRef.documentElement, docRef, winRef)
+        if (checkZoomOnly && lastZoom === zoom) return
+        lastZoom = zoom
         const storageRef = winRef && typeof winRef.localStorage === "object" ? winRef.localStorage : null
         syncDockButtons(docRef, {
           active: Boolean(open.value || skinEnabled.value),
@@ -410,26 +405,30 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
           storage: storageRef,
           onToggle: toggleFromAnchor,
           onReposition: () => {
-            if (open.value) {
-              refreshPopoverPosition()
-            }
+            if (open.value) scheduleDockSync(false)
           },
         })
         observeComposerHeight()
         syncSettingsHostLabels(docRef, tr("skin.title", {}))
         showFallbackFab.value = shouldShowFallbackFab(docRef)
         configureDockObserver()
+        refreshPopoverPosition()
       }
 
-      function scheduleDockSync() {
-        if (pendingRafId !== null) return
+      function scheduleDockSync(checkZoomOnly) {
+        if (!listenersBound) return
+        if (pendingRafId !== null) {
+          if (!checkZoomOnly) zoomOnly = false
+          return
+        }
+        zoomOnly = checkZoomOnly
         if (winRef && typeof winRef.requestAnimationFrame === "function") {
           pendingRafId = winRef.requestAnimationFrame(() => {
             pendingRafId = null
-            syncAllDocks()
+            syncAllDocks(zoomOnly)
           })
         } else {
-          syncAllDocks()
+          syncAllDocks(zoomOnly)
         }
       }
 
@@ -466,13 +465,7 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
       }
 
       function onWindowResize() {
-        if (docRef) {
-          refreshAllDockPositions()
-          showFallbackFab.value = shouldShowFallbackFab(docRef)
-        }
-        if (open.value) {
-          refreshPopoverPosition()
-        }
+        scheduleDockSync(false)
       }
 
       function teardownDomIntegration() {
@@ -515,13 +508,13 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         if (!docRef) return
         if (!mutationObserver && typeof MutationObserver !== "undefined" && docRef.body) {
           mutationObserver = new MutationObserver(() => {
-            scheduleDockSync()
+            scheduleDockSync(false)
           })
         }
-        syncAllDocks()
+        syncAllDocks(false)
         if (!rootZoomObserver && typeof MutationObserver !== "undefined" && docRef.documentElement) {
           rootZoomObserver = new MutationObserver(() => {
-            refreshAllDockPositions()
+            scheduleDockSync(true)
           })
           rootZoomObserver.observe(docRef.documentElement, {
             attributes: true,
@@ -552,24 +545,18 @@ export function createDockSkinPanel(engine, panelControl, introControl) {
         { immediate: true },
       )
 
-      watch(
-        [open, skinEnabled, locale],
-        () => {
-          syncAllDocks()
-          if (open.value) {
-            refreshPopoverPosition()
-          }
-        },
-        { immediate: false },
-      )
+      watch([open, skinEnabled, locale], () => scheduleDockSync(false))
 
       watch(
         bg,
         (nextBg) => {
           if (!nextBg) return
-          alphaDraft.value = clampNumber(nextBg.surface_alpha, 0.2, 1.0, 0.76)
-          readabilityDraft.value = clampNumber(nextBg.readability_scrim, 0, 1, 0.55)
-          blurDraft.value = Math.round(clampNumber(nextBg.blur, 0, 32, 14))
+          const pending = bgSliderScheduler.getPending()
+          if (Object.keys(pending).length) engine.previewBackgroundVars(pending, docRef)
+          const current = { ...nextBg, ...pending }
+          alphaDraft.value = clampNumber(current.surface_alpha, 0.2, 1.0, 0.76)
+          readabilityDraft.value = clampNumber(current.readability_scrim, 0, 1, 0.55)
+          blurDraft.value = Math.round(clampNumber(current.blur, 0, 32, 14))
         },
         { immediate: true },
       )

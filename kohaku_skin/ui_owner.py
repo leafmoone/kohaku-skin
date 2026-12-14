@@ -58,7 +58,8 @@ STATE_LOCK = RLock()
 # StorageScope is frozen: its directories distinguish users, anonymous access and shared-write authority.
 _STATE_CACHE: dict[StorageScope, tuple[float, OwnerState]] = {}
 _STATE_TTL = 2.0
-_CATALOG: dict[StorageScope, tuple[dict[str, SkinPack], dict[str, IntroPack]]] = {}
+_Catalog = tuple[dict[str, SkinPack], dict[str, IntroPack]]
+_CATALOG: dict[StorageScope, _Catalog] = {}
 
 
 def _active_state(pack: SkinPack | None) -> ActiveSkinState | None:
@@ -85,13 +86,18 @@ def invalidate_state_cache(scope: StorageScope | None) -> None:
                 _CATALOG.pop(key, None)
 
 
+def pack_catalog(scope: StorageScope) -> _Catalog:
+    with STATE_LOCK:
+        if scope not in _CATALOG:
+            if len(_CATALOG) >= 64:
+                _CATALOG.pop(next(iter(_CATALOG)))
+            _CATALOG[scope] = list_skins(scope), list_intros(scope)
+        return _CATALOG[scope]
+
+
 def _scan_state(scope: StorageScope) -> OwnerState:
     preferences = load_preferences(scope)
-    if scope not in _CATALOG:
-        if len(_CATALOG) >= 64:
-            _CATALOG.pop(next(iter(_CATALOG)))
-        _CATALOG[scope] = list_skins(scope), list_intros(scope)
-    skins, intros = _CATALOG[scope]
+    skins, intros = pack_catalog(scope)
     intro_id = preferences.intro.active_intro_id
     intro = intros.get(intro_id) if preferences.intro.enabled and intro_id is not None else None
     active = None

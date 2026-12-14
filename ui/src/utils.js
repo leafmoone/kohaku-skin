@@ -510,6 +510,13 @@ export function resolveBackgroundUrl(ownerState, apiBase) {
   return ""
 }
 
+export function resolveWallpaper(ownerState, apiBase) {
+  const live = resolveLiveWallpaperSource(ownerState, apiBase)
+  if (live) return live
+  const url = resolveBackgroundUrl(ownerState, apiBase)
+  return url ? { kind: "static", url } : null
+}
+
 /**
  * Detect custom skin import format ("zip" or "css") from filename, or null if unsupported.
  */

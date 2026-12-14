@@ -389,8 +389,15 @@ export function createFxCanvasController(canvasEl, options) {
     }
   }
 
+  function draw(stamp) {
+    if (!running || disposed || isHidden()) return
+    const dtSec = lastRenderStamp > 0 ? Math.min(0.1, (stamp - lastRenderStamp) / 1000) : 0.016
+    lastRenderStamp = stamp
+    renderFrame(dtSec, stamp / 1000)
+  }
+
   function scheduleTick() {
-    if (!running || disposed || isHidden() || !win || typeof win.requestAnimationFrame !== "function") {
+    if (opts.externalClock || !running || disposed || isHidden() || !win || typeof win.requestAnimationFrame !== "function") {
       return
     }
     if (mode === "ambient" && preset === "minimal-clean") {
@@ -404,9 +411,7 @@ export function createFxCanvasController(canvasEl, options) {
         scheduleTick()
         return
       }
-      const dtSec = lastRenderStamp > 0 ? Math.min(0.1, (stamp - lastRenderStamp) / 1000) : 0.016
-      lastRenderStamp = stamp
-      renderFrame(dtSec, stamp / 1000)
+      draw(stamp)
       scheduleTick()
     })
   }
@@ -506,6 +511,7 @@ export function createFxCanvasController(canvasEl, options) {
     setTime,
     setOutroFade,
     setParallax,
+    draw,
     resize,
     start,
     stop,

@@ -225,15 +225,9 @@ function measureComposerOverlapRect(doc, hostEl, win) {
   if (!barEl) return null
 
   const barZoom = resolveCssZoom(barEl, doc, win)
-  let barHeight = 0
-  if (Number(barEl.offsetHeight) > 0) {
-    barHeight = Math.round(Number(barEl.offsetHeight))
-  } else if (typeof barEl.getBoundingClientRect === "function") {
-    const barRect = barEl.getBoundingClientRect()
-    if (barRect && Number.isFinite(barRect.height) && barRect.height > 0) {
-      barHeight = Math.round(Number(barRect.height) / barZoom)
-    }
-  }
+  let barHeight = Math.round(Number(barEl.offsetHeight) || 0)
+  const barRect = barHeight > 0 ? null : barEl.getBoundingClientRect?.()
+  if (barRect?.height > 0) barHeight = Math.round(barRect.height / barZoom)
 
   const cardEl =
     (typeof barEl.querySelector === "function" &&
@@ -241,9 +235,9 @@ function measureComposerOverlapRect(doc, hostEl, win) {
     barEl
 
   if (typeof cardEl.getBoundingClientRect === "function") {
-    const r = cardEl.getBoundingClientRect()
-    const cardZoom = resolveCssZoom(cardEl, doc, win)
-    if (r && Number.isFinite(r.left) && Number.isFinite(r.right) && (r.width > 0 || barHeight > 0)) {
+    const r = cardEl === barEl && barRect ? barRect : cardEl.getBoundingClientRect()
+    const cardZoom = cardEl === barEl ? barZoom : resolveCssZoom(cardEl, doc, win)
+    if (r && Number.isFinite(r.left) && Number.isFinite(r.right) && r.width > 0) {
       return {
         height: barHeight > 0 ? barHeight : Math.round((Number(r.height) || 0) / cardZoom),
         left: r.left / cardZoom,
@@ -262,7 +256,10 @@ function measureComposerOverlapRect(doc, hostEl, win) {
 export function measureComposerBarHeight(doc, hostEl, win) {
   const info = measureComposerOverlapRect(doc, hostEl, win)
   if (info && info.height > 0) return info.height
+  return fallbackComposerHeight(doc, hostEl, win)
+}
 
+function fallbackComposerHeight(doc, hostEl, win) {
   let col = null
   if (hostEl && typeof hostEl.closest === "function") {
     col = hostEl.closest(".flex-1") || hostEl.closest(".kt-v2") || null
@@ -367,38 +364,51 @@ export function clampDockPosition(rawRightPx, rawBottomPx, bounds, hostSize, min
   }
 }
 
-/**
- * Apply saved or default auto-avoidance position onto the v2-dock position host container.
- */
-export function applyDockHostPosition(dockEl, doc, win, storage) {
-  const hostEl = findDockPositionHost(dockEl)
-  if (!hostEl || !hostEl.style) return null
+function setAttributeIfChanged(el, key, value) {
+  if (el.getAttribute?.(key) !== value) el.setAttribute?.(key, value)
+}
+
+function writePosition(host, pos) {
+  const right = `${pos.rightPx}px`
+  const bottom = `${pos.bottomPx}px`
+  if (host.style.right !== right) host.style.right = right
+  if (host.style.bottom !== bottom) host.style.bottom = bottom
+}
+
+function measureDock(host, doc, win) {
+  const composer = measureComposerOverlapRect(doc, host, win)
+  return {
+    hostSize: resolveHostSize(host, doc, win),
+    bounds: resolveContainerBounds(host, doc, win),
+    composer: composer?.height ? composer : {
+      height: fallbackComposerHeight(doc, host, win), left: null, right: null,
+    },
+  }
+}
+
+function avoidComposer(right, bottom, geometry) {
+  const { bounds, hostSize, composer } = geometry
+  const pos = clampDockPosition(right, bottom, bounds, hostSize, DOCK_SAFE_MARGIN_PX)
+  if (!doesDockOverlapComposerX(pos.rightPx, bounds, hostSize, composer)) return pos
+  return clampDockPosition(pos.rightPx, pos.bottomPx, bounds, hostSize, composer.height + DOCK_COMPOSER_GAP_PX)
+}
+
+function positionHost(host, storage, geometry) {
   const saved = readSavedDockPos(storage)
-  const composerInfo = measureComposerOverlapRect(doc, hostEl, win)
-  const composerHeight = composerInfo && composerInfo.height > 0 ? composerInfo.height : measureComposerBarHeight(doc, hostEl, win)
-  const bounds = resolveContainerBounds(hostEl, doc, win)
-  const hostSize = resolveHostSize(hostEl, doc, win)
-  const composerAvoidBottom = composerHeight > 0 ? composerHeight + DOCK_COMPOSER_GAP_PX : DEFAULT_DOCK_BOTTOM_PX
-  const defaultMinBottom = Math.max(DEFAULT_DOCK_BOTTOM_PX, composerAvoidBottom)
+  const pos = avoidComposer(
+    saved?.rightPx ?? DEFAULT_DOCK_RIGHT_PX,
+    saved?.bottomPx ?? DEFAULT_DOCK_BOTTOM_PX,
+    geometry,
+  )
+  writePosition(host, pos)
+  setAttributeIfChanged(host, "data-ks-dock-custom-pos", saved ? "true" : "false")
+  return pos
+}
 
-  let targetRight = DEFAULT_DOCK_RIGHT_PX
-  let targetBottom = defaultMinBottom
-  let effectiveMinBottom = defaultMinBottom
-
-  if (saved) {
-    targetRight = saved.rightPx
-    targetBottom = saved.bottomPx
-    const overlapsX = doesDockOverlapComposerX(targetRight, bounds, hostSize, composerInfo || { height: composerHeight, left: null, right: null })
-    effectiveMinBottom = overlapsX && composerHeight > 0 ? composerAvoidBottom : DOCK_SAFE_MARGIN_PX
-  }
-
-  const clamped = clampDockPosition(targetRight, targetBottom, bounds, hostSize, effectiveMinBottom)
-  hostEl.style.right = `${clamped.rightPx}px`
-  hostEl.style.bottom = `${clamped.bottomPx}px`
-  if (typeof hostEl.setAttribute === "function") {
-    hostEl.setAttribute("data-ks-dock-custom-pos", saved ? "true" : "false")
-  }
-  return clamped
+export function applyDockHostPosition(dockEl, doc, win, storage) {
+  const host = findDockPositionHost(dockEl)
+  if (!host?.style || host.getAttribute?.("data-ks-dock-dragging") === "true") return null
+  return positionHost(host, storage, measureDock(host, doc, win))
 }
 
 /**
@@ -581,7 +591,7 @@ export function syncDockButtons(doc, options) {
           const cx = Number(moveEv.clientX)
           const cy = Number(moveEv.clientY)
           if (!Number.isFinite(cx) || !Number.isFinite(cy)) return
-          const zoom = resolveCssZoom(dragSession.hostEl, doc, winRef)
+          const zoom = dragSession.zoom
           const dx = (cx - dragSession.startX) / zoom
           const dy = (cy - dragSession.startY) / zoom
           if (!dragSession.moved && Math.abs(dx) + Math.abs(dy) >= 2) {
@@ -590,29 +600,11 @@ export function syncDockButtons(doc, options) {
           }
           const rawRight = dragSession.startRight - dx
           const rawBottom = dragSession.startBottom - dy
-          const composerInfo = measureComposerOverlapRect(doc, dragSession.hostEl, winRef)
-          const composerHeight =
-            composerInfo && composerInfo.height > 0
-              ? composerInfo.height
-              : measureComposerBarHeight(doc, dragSession.hostEl, winRef)
-          const overlapsX = doesDockOverlapComposerX(
-            rawRight,
-            dragSession.bounds,
-            dragSession.hostSize,
-            composerInfo || { height: composerHeight, left: null, right: null },
-          )
-          const minBottom =
-            overlapsX && composerHeight > 0 ? composerHeight + DOCK_COMPOSER_GAP_PX : DOCK_SAFE_MARGIN_PX
-          const nextPos = clampDockPosition(
-            rawRight,
-            rawBottom,
-            dragSession.bounds,
-            dragSession.hostSize,
-            minBottom,
-          )
+          const nextPos = avoidComposer(rawRight, rawBottom, dragSession.geometry)
+          const last = dragSession.lastPos
+          if (nextPos.rightPx === last.rightPx && nextPos.bottomPx === last.bottomPx) return
           dragSession.lastPos = nextPos
-          dragSession.hostEl.style.right = `${nextPos.rightPx}px`
-          dragSession.hostEl.style.bottom = `${nextPos.bottomPx}px`
+          writePosition(dragSession.hostEl, nextPos)
           if (typeof options.onReposition === "function") {
             options.onReposition(nextPos)
           }
@@ -648,12 +640,8 @@ export function syncDockButtons(doc, options) {
             if (typeof downEv.stopPropagation === "function") downEv.stopPropagation()
             const hostEl = findDockPositionHost(dockEl)
             if (!hostEl) return
-            const bounds = resolveContainerBounds(hostEl, doc, winRef)
-            const hostSize = resolveHostSize(hostEl, doc, winRef)
-            const curPos = applyDockHostPosition(dockEl, doc, winRef, storageRef) || {
-              rightPx: DEFAULT_DOCK_RIGHT_PX,
-              bottomPx: DEFAULT_DOCK_BOTTOM_PX,
-            }
+            const geometry = measureDock(hostEl, doc, winRef)
+            const curPos = positionHost(hostEl, storageRef, geometry)
             if (typeof handleEl.setPointerCapture === "function" && downEv.pointerId !== undefined) {
               try {
                 handleEl.setPointerCapture(downEv.pointerId)
@@ -667,8 +655,8 @@ export function syncDockButtons(doc, options) {
               startY: Number(downEv.clientY) || 0,
               startRight: curPos.rightPx,
               startBottom: curPos.bottomPx,
-              bounds,
-              hostSize,
+              geometry,
+              zoom: resolveCssZoom(hostEl, doc, winRef),
               moved: false,
               lastPos: curPos,
             }
@@ -733,15 +721,16 @@ export function syncDockButtons(doc, options) {
     }
 
     if (handleEl) {
-      handleEl.setAttribute("title", dragTitle)
-      handleEl.setAttribute("aria-label", dragTitle)
+      setAttributeIfChanged(handleEl, "title", dragTitle)
+      setAttributeIfChanged(handleEl, "aria-label", dragTitle)
     }
 
     if (btnEl) {
-      btnEl.className = options.active ? "ks-dock-icon-btn ks-dock-icon-btn--active" : "ks-dock-icon-btn"
-      btnEl.setAttribute("title", options.title)
-      btnEl.setAttribute("aria-label", options.title)
-      btnEl.setAttribute("aria-expanded", options.open ? "true" : "false")
+      const cls = options.active ? "ks-dock-icon-btn ks-dock-icon-btn--active" : "ks-dock-icon-btn"
+      if (btnEl.className !== cls) btnEl.className = cls
+      setAttributeIfChanged(btnEl, "title", options.title)
+      setAttributeIfChanged(btnEl, "aria-label", options.title)
+      setAttributeIfChanged(btnEl, "aria-expanded", options.open ? "true" : "false")
       buttons.push(btnEl)
     }
 

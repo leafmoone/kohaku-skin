@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from os import stat_result
 from pathlib import Path
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile, TemporaryDirectory
 from typing import IO, Literal, Protocol
@@ -540,16 +541,23 @@ def _plain(path: Path) -> bool:
 
 def _intro_roots(scope: StorageScope) -> list[tuple[Path, SkinSource]]:
     custom = [root for root in (scope.private_intros, scope.shared_intros) if root is not None]
-    return [(BUILTIN_INTROS_DIR, "builtin"), *((root, "custom") for root in custom if _safe_intro_root(scope, root))]
+    return [(BUILTIN_INTROS_DIR, "builtin"), *((root, "custom") for root in custom if _safe_pack_root(scope, root))]
 
 
-def _safe_intro_root(scope: StorageScope, root: Path) -> bool:
+def _safe_pack_root(scope: StorageScope, root: Path) -> bool:
     base = scope.shared_intros.parent.parent
     try:
         return root.resolve() == base.resolve() / root.relative_to(base)
     except (OSError, RuntimeError) as exc:
-        _LOG.warning("Could not resolve intro root %s: %s", root, exc)
+        _LOG.warning("Could not resolve pack root %s: %s", root, exc)
         return False
+
+
+def valid_pack_directory(scope: StorageScope, pack: SkinPack | IntroPack) -> bool:
+    # A cached pack directory could have been replaced by a link since discovery.
+    return _plain(pack.directory) and (
+        pack.manifest.source == "builtin" or _safe_pack_root(scope, pack.directory.parent)
+    )
 
 
 def _pack_file(directory: Path, name: str) -> Path:
@@ -629,9 +637,22 @@ def _valid_intro_svg(content: bytes) -> bool:
 
 
 @lru_cache(maxsize=128)
-def _checked_intro_svg(resource: Path, identity: tuple[int, ...]) -> bool:
+def _checked_intro_image(resource: Path, identity: tuple[int, ...]) -> bool:
     # The identity is part of the cache key; path safety is rechecked by the caller.
-    return _valid_intro_svg(resource.read_bytes())
+    suffix = resource.suffix.lower()
+    if suffix == ".svg":
+        return _valid_intro_svg(resource.read_bytes())
+    with resource.open("rb") as stream:
+        return _valid_image(suffix, stream.read(12))
+
+
+def validate_intro_media(resource: Path, info: stat_result) -> None:
+    if not 0 < info.st_size <= MAX_INTRO_BYTES:
+        raise OwnerArgumentError(f"Empty or oversized media: {resource.name!r}")
+    if resource.suffix.lower() in IMAGE_TYPES:
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if not _checked_intro_image(resource, identity):
+            raise OwnerArgumentError(f"Unsafe or invalid image: {resource.name!r}")
 
 
 def _read_intro_pack(directory: Path, source: SkinSource, *, checked_archive: bool) -> IntroPack:
@@ -643,24 +664,14 @@ def _read_intro_pack(directory: Path, source: SkinSource, *, checked_archive: bo
     refs = _intro_refs(manifest)
     if not checked_archive and len(refs) >= MAX_FILES:
         raise OwnerArgumentError("Intro manifest and its resources may contain at most 64 files")
-    for name, types in refs.items():
+    for name in refs:
         resource = _pack_file(directory, name)
         info = resource.stat()
         if not checked_archive:
             size += info.st_size
             if size > MAX_INTRO_BYTES:
                 raise OwnerArgumentError("Intro resources exceed the 120 MB limit")
-        suffix = resource.suffix.lower()
-        if suffix == ".svg":
-            identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            if not _checked_intro_svg(resource, identity):
-                raise OwnerArgumentError(f"Unsafe or invalid SVG: {name!r}")
-        elif types is IMAGE_TYPES:
-            with resource.open("rb") as stream:
-                if not _valid_image(suffix, stream.read(12)):
-                    raise OwnerArgumentError(f"Invalid image: {name!r}")
-        elif not info.st_size:
-            raise OwnerArgumentError(f"Empty media: {name!r}")
+        validate_intro_media(resource, info)
     return IntroPack(directory, manifest)
 
 
@@ -717,7 +728,7 @@ def intro_asset(pack: IntroPack, name: str) -> Path | None:
 
 def _intro_destination(scope: StorageScope) -> Path:
     destination = scope.writable_intros
-    if destination is None or not _safe_intro_root(scope, destination):
+    if destination is None or not _safe_pack_root(scope, destination):
         raise OwnerForbiddenError("No writable intro scope")
     destination.mkdir(parents=True, exist_ok=True)
     return destination

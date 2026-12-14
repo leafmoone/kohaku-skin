@@ -6,13 +6,13 @@
 
 import { watch } from "vue"
 
+import { preloadImage } from "./imageReady.js"
 import { createFxCanvasController } from "./IntroFxCanvas.js"
 import {
   buildApiBase,
   clampNumber,
   escapeCssUrl,
-  resolveBackgroundUrl,
-  resolveLiveWallpaperSource,
+  resolveWallpaper,
   rewriteRelativeCssUrls,
   sanitizeCssIdentifier,
 } from "./utils.js"
@@ -33,12 +33,9 @@ function ensureBgRoot(doc) {
   root.id = BG_ROOT_ID
   root.setAttribute("aria-hidden", "true")
 
-  const imageEl = doc.createElement("div")
-  imageEl.className = "ks-bg-image"
   const dimmerEl = doc.createElement("div")
   dimmerEl.className = "ks-bg-dimmer"
 
-  root.appendChild(imageEl)
   root.appendChild(dimmerEl)
 
   if (doc.body) {
@@ -96,10 +93,13 @@ function removeActiveStyle(doc) {
 export function createSkinEngine(pkgName) {
   const appliedTokenKeys = new Set()
   let liveFxController = null
-  let liveVideoUrl = ""
+  let requestId = 0
+  let requested = null
+  let currentLayer = null
+  let pendingVideo = null
+  let outgoing = null
+  let retireTimer = null
   let liveFxPreset = ""
-  let liveVideoVisibilityHandler = null
-  let liveVideoVisibilityDoc = null
   let liveParallaxHandler = null
   let liveParallaxWin = null
   let liveParallaxRafId = null
@@ -126,14 +126,6 @@ export function createSkinEngine(pkgName) {
     }
     liveParallaxRafId = null
     liveParallaxRafIsTimeout = false
-  }
-
-  function detachVideoVisibilityListener() {
-    if (liveVideoVisibilityHandler && liveVideoVisibilityDoc && typeof liveVideoVisibilityDoc.removeEventListener === "function") {
-      liveVideoVisibilityDoc.removeEventListener("visibilitychange", liveVideoVisibilityHandler)
-    }
-    liveVideoVisibilityHandler = null
-    liveVideoVisibilityDoc = null
   }
 
   function detachReducedMotionListener() {
@@ -182,8 +174,6 @@ export function createSkinEngine(pkgName) {
       detachImageParallaxListener(doc)
       return
     }
-    liveParallaxRootEl = bgRoot
-    bgRoot.setAttribute("data-ks-live-image", "true")
     if (liveParallaxHandler && liveParallaxWin === winRef) {
       return
     }
@@ -258,132 +248,28 @@ export function createSkinEngine(pkgName) {
     }
   }
 
-  function teardownLiveMedia(doc) {
-    detachVideoVisibilityListener()
-    detachReducedMotionListener()
-    detachImageParallaxListener(doc)
-    if (liveFxController) {
-      liveFxController.dispose()
-      liveFxController = null
-    }
-    liveVideoUrl = ""
-    liveFxPreset = ""
-    if (!doc) return
+  function syncLiveEffects(doc, liveSource) {
     const bgRoot = doc.getElementById(BG_ROOT_ID)
-    if (!bgRoot) return
-    const existingVideo =
-      typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-video") : null
-    if (existingVideo) {
-      try {
-        if (typeof existingVideo.pause === "function") existingVideo.pause()
-        existingVideo.src = ""
-      } catch (_err) {
-        // Ignore video cleanup errors.
-      }
-      if (existingVideo.parentNode) {
-        existingVideo.parentNode.removeChild(existingVideo)
-      }
-    }
-    const existingCanvas =
-      typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-fx-canvas") : null
-    if (existingCanvas && existingCanvas.parentNode) {
-      existingCanvas.parentNode.removeChild(existingCanvas)
-    }
-  }
-
-  function syncLiveMedia(doc, liveSource) {
-    const bgRoot = ensureBgRoot(doc)
-    const dimmerEl =
-      typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-dimmer") : null
-    const winRef = typeof window !== "undefined" ? window : null
-
-    if (liveSource.kind === "video") {
-      detachReducedMotionListener()
-      detachImageParallaxListener(doc)
-      let videoEl =
-        typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-video") : null
-      if (!videoEl) {
-        videoEl = doc.createElement("video")
-        videoEl.className = "ks-bg-video"
-        videoEl.muted = true
-        videoEl.loop = true
-        videoEl.autoplay = true
-        videoEl.setAttribute("muted", "")
-        videoEl.setAttribute("loop", "")
-        videoEl.setAttribute("playsinline", "")
-        if (dimmerEl && dimmerEl.parentNode === bgRoot) {
-          bgRoot.insertBefore(videoEl, dimmerEl)
-        } else {
-          bgRoot.appendChild(videoEl)
-        }
-      }
-      if (liveSource.posterUrl) {
-        videoEl.poster = liveSource.posterUrl
-      } else if (typeof videoEl.removeAttribute === "function") {
-        videoEl.removeAttribute("poster")
-      }
-      if (liveVideoUrl !== liveSource.url) {
-        liveVideoUrl = liveSource.url
-        videoEl.src = liveSource.url
-        if (typeof videoEl.play === "function") {
-          const p = videoEl.play()
-          if (p && typeof p.catch === "function") p.catch(() => {})
-        }
-      }
-      if (!liveVideoVisibilityHandler && typeof doc.addEventListener === "function") {
-        liveVideoVisibilityDoc = doc
-        liveVideoVisibilityHandler = () => {
-          const curRoot = doc.getElementById(BG_ROOT_ID)
-          const curVideo =
-            curRoot && typeof curRoot.querySelector === "function"
-              ? curRoot.querySelector(".ks-bg-video")
-              : null
-          if (!curVideo) return
-          if (doc.hidden === true) {
-            if (typeof curVideo.pause === "function") curVideo.pause()
-          } else if (typeof curVideo.play === "function") {
-            const playPromise = curVideo.play()
-            if (playPromise && typeof playPromise.catch === "function") {
-              playPromise.catch(() => {})
-            }
-          }
-        }
-        doc.addEventListener("visibilitychange", liveVideoVisibilityHandler)
-      }
-    } else {
-      detachVideoVisibilityListener()
-      const existingVideo =
-        typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-video") : null
-      if (existingVideo) {
-        try {
-          if (typeof existingVideo.pause === "function") existingVideo.pause()
-          existingVideo.src = ""
-        } catch (_err) {
-          // Ignore pause errors.
-        }
-        if (existingVideo.parentNode) {
-          existingVideo.parentNode.removeChild(existingVideo)
-        }
-      }
-      liveVideoUrl = ""
+    const winRef = doc.defaultView
+    // Keep the outgoing layer's geometry independent of the new wallpaper mode.
+    currentLayer?.el.classList.toggle("is-live", liveSource?.kind === "image")
+    if (liveSource?.kind === "image") {
       ensureReducedMotionListener(doc, winRef)
       attachImageParallaxListener(doc, bgRoot, winRef)
+    } else {
+      detachReducedMotionListener()
+      detachImageParallaxListener(doc)
     }
 
-    if (liveSource.fxPreset === "minimal-clean") {
-      if (liveFxController) {
-        liveFxController.dispose()
-        liveFxController = null
-      }
-      liveFxPreset = "minimal-clean"
-      const oldCanvas =
-        typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-fx-canvas") : null
-      if (oldCanvas && oldCanvas.parentNode) {
-        oldCanvas.parentNode.removeChild(oldCanvas)
-      }
+    if (!liveSource || liveSource.kind === "static" || liveSource.fxPreset === "minimal-clean") {
+      liveFxController?.dispose()
+      liveFxController = null
+      liveFxPreset = ""
+      bgRoot?.querySelector(".ks-bg-fx-canvas")?.remove()
       return
     }
 
+    const dimmerEl = bgRoot.querySelector(".ks-bg-dimmer")
     let canvasEl =
       typeof bgRoot.querySelector === "function" ? bgRoot.querySelector(".ks-bg-fx-canvas") : null
     if (!canvasEl) {
@@ -424,6 +310,139 @@ export function createSkinEngine(pkgName) {
     }
   }
 
+  function removeLayer(el) {
+    if (el.tagName === "VIDEO") {
+      el.onplaying = el.onloadeddata = el.onerror = null
+      el.pause()
+      el.removeAttribute("src")
+      el.load()
+    }
+    el.remove()
+  }
+
+  function syncVideoVisibility() {
+    const video = currentLayer?.el
+    if (video?.tagName !== "VIDEO") return
+    if (video.ownerDocument.hidden) video.pause()
+    else video.play()?.catch(() => {
+      // Autoplay may be blocked; keep the decoded first frame on screen.
+    })
+  }
+
+  function clearWallpaper(doc) {
+    requestId += 1
+    requested = null
+    currentLayer = null
+    pendingVideo = null
+    outgoing = null
+    clearTimeout(retireTimer)
+    doc.removeEventListener("visibilitychange", syncVideoVisibility)
+    syncLiveEffects(doc, null)
+    doc.getElementById(BG_ROOT_ID)?.querySelectorAll("video").forEach(removeLayer)
+    removeBgRoot(doc)
+    doc.documentElement.removeAttribute("data-ks-bg-active")
+    doc.documentElement.removeAttribute("data-ks-plate")
+    doc.documentElement.removeAttribute("data-ks-blur-off")
+  }
+
+  function showLayer(doc, el, url) {
+    const root = ensureBgRoot(doc)
+    const video = el.tagName === "VIDEO"
+    const previous = currentLayer?.el
+    // Freeze the previous image before changing the inherited URL. It stays
+    // fully opaque underneath the incoming layer for the entire crossfade.
+    if (previous) {
+      if (outgoing) {
+        // Finish an interrupted entrance before releasing its underlay.
+        previous.style.setProperty("--ks-bg-enter-time", "0s")
+        removeLayer(outgoing)
+      }
+      outgoing = previous
+      if (previous.tagName === "VIDEO") previous.pause()
+      else previous.style.backgroundImage = doc.documentElement.style.getPropertyValue("--ks-bg-image")
+    }
+    const image = video ? requested.posterUrl : url
+    setTrackedProperty(doc.documentElement, "--ks-bg-image", image ? `url("${escapeCssUrl(image)}")` : "none")
+    setFlag(doc.documentElement, "data-ks-bg-active", true)
+    currentLayer = { el, url }
+    doc.removeEventListener("visibilitychange", syncVideoVisibility)
+    if (video) {
+      el.classList.add("is-ready")
+      doc.addEventListener("visibilitychange", syncVideoVisibility)
+      syncVideoVisibility()
+    } else {
+      el.className = "ks-bg-image"
+      root.insertBefore(el, pendingVideo || root.querySelector(".ks-bg-fx-canvas, .ks-bg-dimmer"))
+    }
+    syncLiveEffects(doc, requested)
+    if (previous) {
+      clearTimeout(retireTimer)
+      retireTimer = setTimeout(() => {
+        removeLayer(previous)
+        outgoing = null
+      }, 260)
+    }
+  }
+
+  function requestWallpaper(doc, source) {
+    const last = requested
+    requested = source
+    const video = source.kind === "video"
+    if (last?.url === source.url && (last.kind === "video") === video) {
+      const effectsChanged = last.kind !== source.kind || last.fxPreset !== source.fxPreset ||
+        String(last.focalPoint) !== String(source.focalPoint) ||
+        String(last.secondaryPoint) !== String(source.secondaryPoint)
+      if (effectsChanged && currentLayer?.url === source.url) syncLiveEffects(doc, source)
+      return
+    }
+
+    const id = ++requestId
+    if (pendingVideo) {
+      removeLayer(pendingVideo)
+      pendingVideo = null
+    }
+    if (currentLayer?.url === source.url && (currentLayer.el.tagName === "VIDEO") === video) {
+      syncLiveEffects(doc, source)
+      return
+    }
+
+    const imageUrl = video ? source.posterUrl : source.url
+    if (imageUrl && (!video || !currentLayer)) {
+      preloadImage(imageUrl).then((ready) => {
+        if (id !== requestId || (video && currentLayer)) return
+        if (ready) showLayer(doc, doc.createElement("div"), imageUrl)
+        else if (!video) requested = null
+      })
+    }
+    if (!video) return
+
+    const root = ensureBgRoot(doc)
+    const el = doc.createElement("video")
+    pendingVideo = el
+    el.className = "ks-bg-video"
+    el.muted = true
+    el.loop = true
+    el.playsInline = true
+    el.preload = "auto"
+    el.onloadeddata = el.onplaying = () => {
+      if (id !== requestId || pendingVideo !== el) return
+      pendingVideo = null
+      el.onplaying = el.onloadeddata = el.onerror = null
+      showLayer(doc, el, source.url)
+    }
+    el.onerror = () => {
+      if (id !== requestId) return
+      pendingVideo = null
+      removeLayer(el)
+      requested = null
+      if (source.posterUrl) {
+        requestWallpaper(doc, { ...source, kind: "static", url: source.posterUrl })
+      }
+    }
+    root.insertBefore(el, root.querySelector(".ks-bg-fx-canvas, .ks-bg-dimmer"))
+    el.src = source.url
+  }
+
   function clearInlineTokens(rootEl) {
     for (const key of appliedTokenKeys) {
       rootEl.style.removeProperty(key)
@@ -432,21 +451,18 @@ export function createSkinEngine(pkgName) {
   }
 
   function setTrackedProperty(rootEl, key, value) {
-    rootEl.style.setProperty(key, value)
+    if (rootEl.style.getPropertyValue(key) !== value) rootEl.style.setProperty(key, value)
     appliedTokenKeys.add(key)
   }
 
   function clearAll(doc) {
     if (!doc || !doc.documentElement) return
-    teardownLiveMedia(doc)
+    clearWallpaper(doc)
     const rootEl = doc.documentElement
     rootEl.removeAttribute("data-ks-active")
     rootEl.removeAttribute("data-ks-skin")
-    rootEl.removeAttribute("data-ks-bg-active")
-    rootEl.removeAttribute("data-ks-plate")
     clearInlineTokens(rootEl)
     removeActiveStyle(doc)
-    removeBgRoot(doc)
   }
 
   function applyOwnerState(ownerState, hostInfoValue, doc) {
@@ -465,7 +481,7 @@ export function createSkinEngine(pkgName) {
       return
     }
 
-    clearInlineTokens(rootEl)
+    const tokens = new Map()
 
     const apiBase = buildApiBase(hostInfoValue, pkgName)
     const payload = ownerState.active_skin_payload
@@ -478,8 +494,8 @@ export function createSkinEngine(pkgName) {
 
     if (skinActive) {
       const safeId = sanitizeCssIdentifier(payload.id)
-      rootEl.setAttribute("data-ks-active", "true")
-      rootEl.setAttribute("data-ks-skin", safeId)
+      setFlag(rootEl, "data-ks-active", true)
+      if (rootEl.getAttribute("data-ks-skin") !== safeId) rootEl.setAttribute("data-ks-skin", safeId)
 
       if (payload.tokens && typeof payload.tokens === "object") {
         for (const [tokenKey, tokenVal] of Object.entries(payload.tokens)) {
@@ -489,7 +505,7 @@ export function createSkinEngine(pkgName) {
           ) {
             const trimmed = String(tokenVal).trim()
             if (trimmed) {
-              setTrackedProperty(rootEl, tokenKey, trimmed)
+              tokens.set(tokenKey, trimmed)
             }
           }
         }
@@ -508,49 +524,35 @@ export function createSkinEngine(pkgName) {
       removeActiveStyle(doc)
     }
 
-    const liveSource = resolveLiveWallpaperSource(ownerState, apiBase)
-    const staticBgUrl = liveSource ? "" : resolveBackgroundUrl(ownerState, apiBase)
-    if (liveSource || staticBgUrl) {
-      const bg = prefs.background && typeof prefs.background === "object" ? prefs.background : {}
-      const fit = bg.fit === "contain" ? "contain" : "cover"
-      const dim = clampNumber(bg.dim, 0, 0.85, 0.24)
-      const blur = Math.round(clampNumber(bg.blur, 0, 32, 14))
-      const surfaceAlpha = clampNumber(bg.surface_alpha, 0.2, 1.0, 0.76)
-      const readability = clampNumber(bg.readability_scrim, 0, 1, 0.55)
-
-      rootEl.setAttribute("data-ks-bg-active", "true")
-      if (liveSource && liveSource.kind === "video") {
-        setTrackedProperty(
-          rootEl,
-          "--ks-bg-image",
-          liveSource.posterUrl ? `url("${escapeCssUrl(liveSource.posterUrl)}")` : "none",
-        )
-      } else {
-        const imgUrl = liveSource ? liveSource.url : staticBgUrl
-        setTrackedProperty(rootEl, "--ks-bg-image", `url("${escapeCssUrl(imgUrl)}")`)
-      }
-      setTrackedProperty(rootEl, "--ks-bg-fit", fit)
-      setTrackedProperty(rootEl, "--ks-bg-dim", String(dim))
-      setTrackedProperty(rootEl, "--ks-backdrop-blur", `${blur}px`)
-      setTrackedProperty(rootEl, "--ks-surface-alpha", String(surfaceAlpha))
-      setTrackedProperty(rootEl, "--ks-readability", String(readability))
-      if (readability > 0.02) {
-        rootEl.setAttribute("data-ks-plate", "true")
-      } else {
-        rootEl.removeAttribute("data-ks-plate")
-      }
-      if (liveSource) {
-        syncLiveMedia(doc, liveSource)
-      } else {
-        teardownLiveMedia(doc)
-        ensureBgRoot(doc)
-      }
-    } else {
-      teardownLiveMedia(doc)
-      rootEl.removeAttribute("data-ks-bg-active")
-      rootEl.removeAttribute("data-ks-plate")
-      removeBgRoot(doc)
+    const source = resolveWallpaper(ownerState, apiBase)
+    if (source) {
+      const bg = prefs.background || {}
+      tokens.set("--ks-bg-image", currentLayer ? rootEl.style.getPropertyValue("--ks-bg-image") : "none")
+      tokens.set("--ks-bg-fit", bg.fit === "contain" ? "contain" : "cover")
+      tokens.set("--ks-bg-dim", String(clampNumber(bg.dim, 0, 0.85, 0.24)))
+      tokens.set("--ks-surface-alpha", String(clampNumber(bg.surface_alpha, 0.2, 1, 0.76)))
+      tokens.set("--ks-backdrop-blur", `${Math.round(clampNumber(bg.blur, 0, 32, 14))}px`)
+      tokens.set("--ks-readability", String(clampNumber(bg.readability_scrim, 0, 1, 0.55)))
+    } else if (appliedTokenKeys.has("--ks-bg-image")) {
+      clearWallpaper(doc)
     }
+    for (const key of appliedTokenKeys) {
+      if (!tokens.has(key)) {
+        rootEl.style.removeProperty(key)
+        appliedTokenKeys.delete(key)
+      }
+    }
+    for (const [key, value] of tokens) setTrackedProperty(rootEl, key, value)
+    if (source) {
+      setFlag(rootEl, "data-ks-blur-off", tokens.get("--ks-backdrop-blur") === "0px")
+      setFlag(rootEl, "data-ks-plate", Number(tokens.get("--ks-readability")) > 0.02)
+      requestWallpaper(doc, source)
+    }
+  }
+
+  function setFlag(rootEl, name, enabled) {
+    if (enabled && rootEl.getAttribute(name) !== "true") rootEl.setAttribute(name, "true")
+    if (!enabled && rootEl.hasAttribute(name)) rootEl.removeAttribute(name)
   }
 
   /**
@@ -560,16 +562,14 @@ export function createSkinEngine(pkgName) {
   function previewBackgroundVars(partial, doc) {
     if (!doc || !doc.documentElement) return
     const rootEl = doc.documentElement
-    if (rootEl.getAttribute("data-ks-bg-active") !== "true") return
+    if (!requested && !currentLayer) return
     if (partial.dim !== undefined) {
       setTrackedProperty(rootEl, "--ks-bg-dim", String(clampNumber(partial.dim, 0, 0.85, 0.24)))
     }
     if (partial.blur !== undefined) {
-      setTrackedProperty(
-        rootEl,
-        "--ks-backdrop-blur",
-        `${Math.round(clampNumber(partial.blur, 0, 32, 14))}px`,
-      )
+      const blur = Math.round(clampNumber(partial.blur, 0, 32, 14))
+      setTrackedProperty(rootEl, "--ks-backdrop-blur", `${blur}px`)
+      setFlag(rootEl, "data-ks-blur-off", blur === 0)
     }
     if (partial.surface_alpha !== undefined) {
       setTrackedProperty(
@@ -581,11 +581,7 @@ export function createSkinEngine(pkgName) {
     if (partial.readability_scrim !== undefined) {
       const readability = clampNumber(partial.readability_scrim, 0, 1, 0.55)
       setTrackedProperty(rootEl, "--ks-readability", String(readability))
-      if (readability > 0.02) {
-        rootEl.setAttribute("data-ks-plate", "true")
-      } else {
-        rootEl.removeAttribute("data-ks-plate")
-      }
+      setFlag(rootEl, "data-ks-plate", readability > 0.02)
     }
   }
 
